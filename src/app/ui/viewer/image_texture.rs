@@ -1,14 +1,24 @@
 //! Conversion of neutral display pixels to egui textures and viewer image sizing.
 
+use std::sync::Arc;
+
 use eframe::egui;
 
 use crate::dicom::DisplayPixels;
+
+/// The fewest pixels worth handing to a thread of their own when new pixels
+/// are copied into a texture image: a 512 x 512 CT slice takes one thread.
+const PIXELS_PER_THREAD: usize = 1 << 18;
 
 /// An image shown in the 2D viewer. Its texture is smaller than the source
 /// image when the source does not fit the GPU; layout and the pixel probe use
 /// the source size.
 pub(in crate::app) struct ViewerImage {
     pub(in crate::app) texture: egui::TextureHandle,
+    /// The pixels last handed to the texture. egui lets go of them once it
+    /// has sent them to the GPU, and the next window/level change then writes
+    /// over them instead of filling a newly allocated image.
+    image: Arc<egui::ColorImage>,
     /// Columns and rows of the source image.
     pub(in crate::app) source_size: [usize; 2],
 }
@@ -21,11 +31,34 @@ impl ViewerImage {
         pixels: DisplayPixels,
     ) -> Self {
         let source_size = [pixels.width, pixels.height];
+        let image = Arc::new(texture_image(context, pixels));
 
         Self {
-            texture: upload_display_pixels(context, texture_name, pixels),
+            texture: context.load_texture(
+                texture_name,
+                Arc::clone(&image),
+                egui::TextureOptions::LINEAR,
+            ),
+            image,
             source_size,
         }
+    }
+
+    /// Show `pixels`, the source on screen drawn again, as after a
+    /// window/level change, in the same texture.
+    pub(in crate::app) fn replace(&mut self, context: &egui::Context, pixels: DisplayPixels) {
+        self.source_size = [pixels.width, pixels.height];
+        let pixels = fitted_to_texture(context, pixels);
+        let size = [pixels.width, pixels.height];
+
+        match Arc::get_mut(&mut self.image) {
+            Some(image) if image.size == size => copy_into_image(&pixels.rgba, image),
+            _ => {
+                self.image = Arc::new(egui::ColorImage::from_rgba_unmultiplied(size, &pixels.rgba));
+            }
+        }
+        self.texture
+            .set(Arc::clone(&self.image), egui::TextureOptions::LINEAR);
     }
 }
 
@@ -36,12 +69,55 @@ pub(in crate::app) fn upload_display_pixels(
     texture_name: &str,
     pixels: DisplayPixels,
 ) -> egui::TextureHandle {
-    let max_texture_side = context.input(|input| input.max_texture_side);
-    let pixels = shrunk_to_texture_side(pixels, max_texture_side);
-    let color_image =
-        egui::ColorImage::from_rgba_unmultiplied([pixels.width, pixels.height], &pixels.rgba);
+    context.load_texture(
+        texture_name,
+        texture_image(context, pixels),
+        egui::TextureOptions::LINEAR,
+    )
+}
 
-    context.load_texture(texture_name, color_image, egui::TextureOptions::LINEAR)
+/// The texture image of `pixels`, shrunk to fit the largest texture the GPU
+/// allows.
+fn texture_image(context: &egui::Context, pixels: DisplayPixels) -> egui::ColorImage {
+    let pixels = fitted_to_texture(context, pixels);
+    egui::ColorImage::from_rgba_unmultiplied([pixels.width, pixels.height], &pixels.rgba)
+}
+
+fn fitted_to_texture(context: &egui::Context, pixels: DisplayPixels) -> DisplayPixels {
+    let max_texture_side = context.input(|input| input.max_texture_side);
+    shrunk_to_texture_side(pixels, max_texture_side)
+}
+
+/// Write unmultiplied RGBA `rgba` over `image`'s pixels of the same size, as
+/// [`egui::ColorImage::from_rgba_unmultiplied`] converts them, splitting a
+/// large image across threads.
+fn copy_into_image(rgba: &[u8], image: &mut egui::ColorImage) {
+    let pixel_count = image.pixels.len();
+    let threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZero::get)
+        .min(pixel_count / PIXELS_PER_THREAD)
+        .max(1);
+    let pixels_per_thread = pixel_count.div_ceil(threads).max(1);
+
+    let copy = |pixels: &mut [egui::Color32], rgba: &[u8]| {
+        for (pixel, rgba) in pixels.iter_mut().zip(rgba.chunks_exact(4)) {
+            *pixel = egui::Color32::from_rgba_unmultiplied(rgba[0], rgba[1], rgba[2], rgba[3]);
+        }
+    };
+
+    std::thread::scope(|scope| {
+        let mut parts = image
+            .pixels
+            .chunks_mut(pixels_per_thread)
+            .zip(rgba.chunks(pixels_per_thread * 4));
+        let own_part = parts.next();
+        for (pixels, rgba) in parts {
+            scope.spawn(move || copy(pixels, rgba));
+        }
+        if let Some((pixels, rgba)) = own_part {
+            copy(pixels, rgba);
+        }
+    });
 }
 
 /// Fit oversized pixels to the texture limit, rounding the shorter side to
@@ -123,7 +199,9 @@ pub(super) fn fit_image_to_available_space(
 
 #[cfg(test)]
 mod tests {
-    use super::shrunk_to_texture_side;
+    use eframe::egui;
+
+    use super::{ViewerImage, shrunk_to_texture_side};
     use crate::dicom::DisplayPixels;
 
     #[test]
@@ -211,5 +289,73 @@ mod tests {
 
         let single = shrunk_to_texture_side(row(1), 0);
         assert_eq!([single.width, single.height], [1, 1]);
+    }
+
+    /// The image egui sends `texture` to the GPU in the pass's output.
+    fn sent_image(context: &egui::Context, texture: &egui::TextureHandle) -> egui::ColorImage {
+        let delta = context.tex_manager().write().take_delta();
+        let (_, image_delta) = delta
+            .set
+            .iter()
+            .rfind(|(id, _)| *id == texture.id())
+            .expect("the texture is sent");
+        assert!(image_delta.is_whole());
+        let egui::ImageData::Color(image) = &image_delta.image;
+        egui::ColorImage::clone(image)
+    }
+
+    /// Pixels drawn again for the image on screen reach its texture exactly as
+    /// a fresh upload of them would: while egui still holds the image sent
+    /// before or after it has sent it, over the texture limit or within it,
+    /// and at a new size. The 614,400 pixel image is split between two threads
+    /// on a machine that has them. egui needs a limit of at least 1024 for its
+    /// own font texture.
+    #[test]
+    fn replaced_pixels_reach_the_texture_as_a_fresh_upload_would() {
+        let pattern = |seed: usize| {
+            move |column: usize, row: usize| {
+                let value = (column * 7 + row * 13 + seed) as u8;
+                [
+                    value,
+                    value ^ 0x5A,
+                    (row + seed) as u8,
+                    (column * 3 + seed) as u8,
+                ]
+            }
+        };
+        for (size, next_size, limit) in [
+            ([1024, 600], [1024, 600], 4096),
+            ([2048, 600], [2048, 600], 1024),
+            ([3, 2], [5, 4], 1024),
+        ] {
+            let context = egui::Context::default();
+            let _ = context.run_ui(
+                egui::RawInput {
+                    max_texture_side: Some(limit),
+                    ..Default::default()
+                },
+                |_| {},
+            );
+            let fresh = |[width, height]: [usize; 2], seed| {
+                let pixels = shrunk_to_texture_side(pixels(width, height, pattern(seed)), limit);
+                egui::ColorImage::from_rgba_unmultiplied(
+                    [pixels.width, pixels.height],
+                    &pixels.rgba,
+                )
+            };
+            let mut image =
+                ViewerImage::upload(&context, "replaced", pixels(size[0], size[1], pattern(0)));
+
+            // egui still holds the uploaded image.
+            image.replace(&context, pixels(size[0], size[1], pattern(1)));
+            assert_eq!(sent_image(&context, &image.texture), fresh(size, 1));
+
+            image.replace(&context, pixels(size[0], size[1], pattern(2)));
+            assert_eq!(sent_image(&context, &image.texture), fresh(size, 2));
+
+            image.replace(&context, pixels(next_size[0], next_size[1], pattern(3)));
+            assert_eq!(sent_image(&context, &image.texture), fresh(next_size, 3));
+            assert_eq!(image.source_size, next_size);
+        }
     }
 }

@@ -138,7 +138,7 @@ mod tests {
         DecodedCacheEntry {
             path: PathBuf::from(name),
             frame_index: 0,
-            frame: Ok(monochrome_test_frame(rows, columns)),
+            frame: Ok(monochrome_test_frame(rows, columns, &[])),
             metadata: DicomMetadata {
                 curated_items: Vec::new(),
                 all_items: Vec::new(),
@@ -305,7 +305,7 @@ mod tests {
     /// cache of 512 x 512 16-bit slices fits the default budget.
     #[test]
     fn the_default_budget_holds_a_full_cache_of_ct_slices() {
-        let ct_slice_bytes = monochrome_test_frame(512, 512).resident_bytes();
+        let ct_slice_bytes = monochrome_test_frame(512, 512, &[]).resident_bytes();
 
         assert!(DEFAULT_CACHE_CAPACITY * ct_slice_bytes <= DEFAULT_CACHE_BYTE_BUDGET);
     }

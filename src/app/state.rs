@@ -306,6 +306,60 @@ impl Default for EditWindowingDialogState {
     }
 }
 
+/// What a left-drag on the 2D image does. Right-drag always zooms and
+/// middle-drag always pans, whichever tool is selected.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) enum ViewerTool {
+    #[default]
+    WindowLevel,
+    Pan,
+    Zoom,
+    /// A left-drag measures the distance it spans.
+    Length,
+    /// Three left-clicks measure the angle at the second.
+    Angle,
+}
+
+impl ViewerTool {
+    /// The tools in the order the tools row shows them.
+    pub(super) const ALL: [Self; 5] = [
+        Self::WindowLevel,
+        Self::Pan,
+        Self::Zoom,
+        Self::Length,
+        Self::Angle,
+    ];
+}
+
+/// A measurement drawn on a 2D frame. Its points are in that frame's pixels,
+/// from the top-left corner of the stored image, so it follows every zoom,
+/// pan, flip and turn of the view.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Measurement {
+    /// The distance between two points.
+    Length([egui::Pos2; 2]),
+    /// The angle at the middle point, between the arms to the other two.
+    Angle([egui::Pos2; 3]),
+}
+
+/// The points placed so far of a measurement still being drawn.
+pub(super) struct MeasurementDraft {
+    /// The file and frame the points are on.
+    pub(super) frame: (PathBuf, u32),
+    /// The tool drawing it.
+    pub(super) tool: ViewerTool,
+    pub(super) points: Vec<egui::Pos2>,
+}
+
+/// The measurements drawn on the open images. They last until another file
+/// or folder is opened and are never saved.
+#[derive(Default)]
+pub(super) struct MeasurementState {
+    /// Each frame's finished measurements, by file and frame.
+    pub(super) by_frame: HashMap<(PathBuf, u32), Vec<Measurement>>,
+    pub(super) draft: Option<MeasurementDraft>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct ViewportTransform {
     pub(super) zoom: f32,
@@ -600,6 +654,10 @@ pub(crate) struct DicronApp {
     pub(super) keyboard_owned_last_frame: bool,
     pub(super) viewport_transform: ViewportTransform,
     pub(super) viewport_zoom_anchor: Option<egui::Pos2>,
+    /// The tool a left-drag on the 2D image uses. It is not saved, so every
+    /// start begins with window/level.
+    pub(super) viewer_tool: ViewerTool,
+    pub(super) measurements: MeasurementState,
     pub(super) playback: PlaybackState,
 
     pub(super) three_d: ThreeDState,
@@ -649,6 +707,8 @@ impl Default for DicronApp {
             keyboard_owned_last_frame: false,
             viewport_transform: ViewportTransform::default(),
             viewport_zoom_anchor: None,
+            viewer_tool: ViewerTool::default(),
+            measurements: MeasurementState::default(),
             playback: PlaybackState::default(),
             three_d: ThreeDState::default(),
             panel_layout: PanelLayout::default(),

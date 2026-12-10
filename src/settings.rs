@@ -41,6 +41,10 @@ pub(crate) struct AppSettings {
     pub(crate) check_for_updates_on_startup: bool,
     /// Which application theme Dicron follows.
     pub(crate) theme_preference: ThemePreference,
+    /// Whether the 2D viewer shows its row of tools under the viewer controls.
+    pub(crate) show_viewer_tools: bool,
+    /// The file `save` writes; without one, changes stay in memory.
+    file_path: Option<PathBuf>,
 }
 
 impl Default for AppSettings {
@@ -52,25 +56,47 @@ impl Default for AppSettings {
             dicom_tree_view_mode: DicomTreeViewMode::SeriesPreviews,
             check_for_updates_on_startup: true,
             theme_preference: ThemePreference::System,
+            show_viewer_tools: true,
+            file_path: None,
         }
     }
 }
 
 impl AppSettings {
     pub(crate) fn load() -> Self {
-        let Some((load_path, migrate_to_canonical_path)) = settings_load_path() else {
-            return Self::default();
-        };
-
-        let Ok(settings_text) = std::fs::read_to_string(load_path) else {
-            return Self::default();
-        };
-
-        let settings = Self::from_text(&settings_text);
+        let (mut settings, migrate_to_canonical_path) = Self::read_saved();
+        settings.file_path = settings_path();
         if migrate_to_canonical_path {
             settings.save();
         }
         settings
+    }
+
+    /// The saved settings, and whether they were read from a legacy file that
+    /// should move to the canonical one.
+    fn read_saved() -> (Self, bool) {
+        let Some((load_path, migrate_to_canonical_path)) = settings_load_path() else {
+            return (Self::default(), false);
+        };
+
+        let Ok(settings_text) = std::fs::read_to_string(load_path) else {
+            return (Self::default(), false);
+        };
+
+        (Self::from_text(&settings_text), migrate_to_canonical_path)
+    }
+
+    /// Settings read from and saved to `file_path`, so tests can exercise
+    /// saving without touching the user's settings file.
+    #[cfg(test)]
+    pub(crate) fn stored_at(file_path: PathBuf) -> Self {
+        let settings = std::fs::read_to_string(&file_path)
+            .map_or_else(|_| Self::default(), |text| Self::from_text(&text));
+
+        Self {
+            file_path: Some(file_path),
+            ..settings
+        }
     }
 
     fn from_text(settings_text: &str) -> Self {
@@ -110,6 +136,9 @@ impl AppSettings {
                         settings.theme_preference = theme_preference;
                     }
                 }
+                "show_viewer_tools" => {
+                    settings.show_viewer_tools = value.trim() != "false";
+                }
                 _ => {}
             }
         }
@@ -137,6 +166,11 @@ impl AppSettings {
         self.save();
     }
 
+    pub(crate) fn set_show_viewer_tools(&mut self, show_viewer_tools: bool) {
+        self.show_viewer_tools = show_viewer_tools;
+        self.save();
+    }
+
     pub(crate) fn remember_open_dicom_path(&mut self, selected_dicom_path: &Path) {
         if let Some(directory) = selected_dicom_path.parent().filter(|path| path.is_dir()) {
             self.open_dicom_directory = Some(directory.to_path_buf());
@@ -152,7 +186,7 @@ impl AppSettings {
     }
 
     fn save(&self) {
-        let Some(settings_path) = settings_path() else {
+        let Some(settings_path) = &self.file_path else {
             return;
         };
 
@@ -203,6 +237,14 @@ impl AppSettings {
 
         settings_text.push_str("theme_preference=");
         settings_text.push_str(theme_preference_value(self.theme_preference));
+        settings_text.push('\n');
+
+        settings_text.push_str("show_viewer_tools=");
+        settings_text.push_str(if self.show_viewer_tools {
+            "true"
+        } else {
+            "false"
+        });
         settings_text.push('\n');
 
         settings_text
@@ -368,6 +410,27 @@ mod tests {
             unknown_setting.dicom_tree_view_mode,
             DicomTreeViewMode::SeriesPreviews
         );
+    }
+
+    #[test]
+    fn viewer_tools_visibility_round_trips_through_settings_text() {
+        for show_viewer_tools in [true, false] {
+            let settings = AppSettings {
+                show_viewer_tools,
+                ..Default::default()
+            };
+            let loaded_settings = AppSettings::from_text(&settings.to_text());
+
+            assert_eq!(loaded_settings.show_viewer_tools, show_viewer_tools);
+        }
+    }
+
+    /// Settings saved before the tools row existed show it.
+    #[test]
+    fn missing_viewer_tools_setting_shows_the_tools_row() {
+        let missing_setting = AppSettings::from_text("theme_preference=dark\n");
+
+        assert!(missing_setting.show_viewer_tools);
     }
 
     #[test]

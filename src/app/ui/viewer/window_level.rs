@@ -10,6 +10,21 @@ use crate::app::state::{
 use crate::dicom::DicomWindow;
 use crate::theme;
 
+/// The widest measured value span at which a window/level drag moves one
+/// value unit per point, as on CT, MR and 8-bit images. Frames spanning more,
+/// such as 14- and 16-bit radiographs, move span / 4096 units per point.
+const DRAG_UNIT_SPAN: f64 = 4096.0;
+
+/// Value units the window moves per point of drag on a frame whose values
+/// span `measured_range`; one when the range is unknown or too wide to
+/// subtract.
+fn drag_step(measured_range: Option<(f64, f64)>) -> f64 {
+    measured_range
+        .map(|(minimum, maximum)| maximum - minimum)
+        .filter(|span| span.is_finite())
+        .map_or(1.0, |span| (span / DRAG_UNIT_SPAN).max(1.0))
+}
+
 impl WindowLevelState {
     pub(in crate::app) fn current(&self) -> WindowLevel {
         self.current
@@ -101,8 +116,20 @@ impl DicronApp {
             return;
         }
 
+        let measured_range = self
+            .current_frame_key
+            .as_ref()
+            .and_then(|(path, frame_index)| {
+                self.decoded_cache
+                    .peek(path, *frame_index)?
+                    .frame
+                    .as_ref()
+                    .ok()?
+                    .measured_range
+            });
+        let step = drag_step(measured_range);
         self.window_level
-            .adjust(drag_motion.y as f64, drag_motion.x as f64);
+            .adjust(drag_motion.y as f64 * step, drag_motion.x as f64 * step);
         self.save_current_series_window_level();
         self.refresh_dicom_texture(context);
     }
@@ -300,7 +327,104 @@ impl DicronApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{WindowLevel, WindowLevelState, WindowPreset};
+    use std::path::PathBuf;
+
+    use eframe::egui;
+
+    use super::super::viewport;
+    use super::{WindowLevel, WindowLevelState, WindowPreset, drag_step};
+    use crate::app::DicronApp;
+    use crate::app::frame_cache::DecodedCacheEntry;
+    use crate::dicom::{DicomMetadata, monochrome_test_frame};
+
+    /// One value unit per point up to a measured span of 4096, span / 4096
+    /// above it: a 14-bit mammogram spanning 15,000 moves about 3.7 units
+    /// per point and a 16-bit radiograph spanning 61,000 about 15.
+    #[test]
+    fn drag_step_is_one_up_to_a_span_of_4096_and_scales_above_it() {
+        assert_eq!(drag_step(Some((0.0, 255.0))), 1.0);
+        assert_eq!(drag_step(Some((-1_024.0, 3_072.0))), 1.0);
+        assert_eq!(drag_step(Some((340.0, 15_340.0))), 3.662_109_375);
+        assert_eq!(drag_step(Some((1_500.0, 62_500.0))), 14.892_578_125);
+        assert_eq!(drag_step(Some((7.0, 7.0))), 1.0);
+    }
+
+    /// Without a measured range, or with one too wide to subtract, a drag
+    /// keeps one value unit per point.
+    #[test]
+    fn drag_step_is_one_without_a_usable_measured_range() {
+        assert_eq!(drag_step(None), 1.0);
+        assert_eq!(drag_step(Some((-f64::MAX, f64::MAX))), 1.0);
+    }
+
+    /// Shows a 1 x 2 frame of `samples`, stored in 16 bits, in the 2D viewer,
+    /// drags across it by `motion` points with the primary button, and
+    /// returns how much the window's center and width changed.
+    fn window_change_after_drag(samples: &[u16], motion: egui::Vec2) -> (f64, f64) {
+        let context = egui::Context::default();
+        let path = PathBuf::from("window-drag.dcm");
+        let mut app = DicronApp::default();
+        app.decoded_cache.insert(DecodedCacheEntry {
+            path: path.clone(),
+            frame_index: 0,
+            frame: Ok(monochrome_test_frame(1, 2, samples)),
+            metadata: DicomMetadata {
+                curated_items: Vec::new(),
+                all_items: Vec::new(),
+                overlay: Default::default(),
+            },
+        });
+        assert!(app.load_dicom_path(&context, path, 0, None));
+        let before = app.window_level.current();
+
+        let mut show_viewer = |events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let _ = context.run_ui(input, |ui| viewport::show(&mut app, ui));
+        };
+        let start = egui::pos2(400.0, 300.0);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        show_viewer(Vec::new());
+        show_viewer(vec![egui::Event::PointerMoved(start), button(start, true)]);
+        show_viewer(vec![egui::Event::PointerMoved(start + motion)]);
+        show_viewer(vec![button(start + motion, false)]);
+
+        let after = app.window_level.current();
+        (after.center - before.center, after.width - before.width)
+    }
+
+    /// A drag moves the window by the frame's measured span / 4096 per point:
+    /// 61,440 / 4096 = 15 here. Dragging down raises the center and dragging
+    /// right widens the window.
+    #[test]
+    fn dragging_a_wide_range_frame_moves_the_window_proportionally_faster() {
+        assert_eq!(
+            window_change_after_drag(&[0, 61_440], egui::vec2(10.0, 4.0)),
+            (4.0 * 15.0, 10.0 * 15.0)
+        );
+    }
+
+    /// A CT-like frame, 12-bit values stored in 16 bits, measures a span under
+    /// 4096 and keeps one value unit per point, though its 16 stored bits
+    /// allow 65,536 values.
+    #[test]
+    fn dragging_a_ct_like_frame_moves_the_window_one_unit_per_point() {
+        assert_eq!(
+            window_change_after_drag(&[0, 4_095], egui::vec2(10.0, 4.0)),
+            (4.0, 10.0)
+        );
+    }
 
     #[test]
     fn adjustment_clamps_width_and_center_to_the_frame_range() {
