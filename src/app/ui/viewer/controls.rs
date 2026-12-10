@@ -33,8 +33,14 @@ pub(super) fn show_control_row(
     let preset_button_label = format!("Preset: {}", app.window_level.active_preset_label());
     let three_d_supported = app.series_supports_three_d();
     let gpu_available = app.three_d.gpu_available;
+    let viewer_collapsed = app.panel_layout.viewer_collapsed();
 
     theme::toolbar_row(ui, |ui| {
+        // A collapsed viewer has nothing to control: the row stays in place, disabled.
+        if viewer_collapsed {
+            ui.disable();
+        }
+
         // Leads the row, where the `2D` button sits once a 3D mode is open.
         if let Some(mode) =
             super::super::three_d::show_open_menu(ui, three_d_supported, gpu_available)
@@ -324,4 +330,126 @@ pub(super) fn show_slice_scrollbar(
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::actions::loading_tests::{temporary_file, write_single_pixel_dicom};
+    use crate::app::state::ResizeSide;
+    use crate::dicom::{SliceItem, build_for_file};
+
+    /// Each text one frame of the control row paints, with where it is
+    /// painted, and the action the frame returns.
+    fn show_row(
+        context: &egui::Context,
+        app: &mut DicronApp,
+        events: Vec<egui::Event>,
+    ) -> (Vec<(String, egui::Rect)>, Option<ViewerControlAction>) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1_200.0, 200.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let mut action = None;
+        let output = context.run_ui(input, |ui| action = show_control_row(app, ui));
+
+        let mut texts = Vec::new();
+        let mut stack: Vec<_> = output
+            .shapes
+            .into_iter()
+            .map(|clipped| clipped.shape)
+            .collect();
+        while let Some(shape) = stack.pop() {
+            match shape {
+                egui::Shape::Vec(nested) => stack.extend(nested),
+                egui::Shape::Text(text) => texts.push((
+                    text.galley.text().to_owned(),
+                    egui::Rect::from_min_size(text.pos, text.galley.size()),
+                )),
+                _ => {}
+            }
+        }
+        texts.sort_by(|(a, _), (b, _)| a.cmp(b));
+        (texts, action)
+    }
+
+    /// A press and release at `position`, returning the action they make.
+    fn click(
+        context: &egui::Context,
+        app: &mut DicronApp,
+        position: egui::Pos2,
+    ) -> Option<ViewerControlAction> {
+        let button = |pressed| egui::Event::PointerButton {
+            pos: position,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        show_row(
+            context,
+            app,
+            vec![egui::Event::PointerMoved(position), button(true)],
+        );
+        show_row(context, app, vec![button(false)]).1
+    }
+
+    /// While the viewer is collapsed its controls stay where they are, so
+    /// the toolbar does not move, but do nothing: Reset Display resets
+    /// nothing and Play does not start. Restored, they act again.
+    #[test]
+    fn a_collapsed_viewer_keeps_its_controls_in_place_but_disabled() {
+        let first = temporary_file("controls-first");
+        let second = temporary_file("controls-second");
+        write_single_pixel_dicom(&first);
+        write_single_pixel_dicom(&second);
+        let mut index = build_for_file(&first).unwrap();
+        index.patients[0].studies[0].series_groups[0]
+            .slices
+            .push(SliceItem {
+                path: second.to_path_buf(),
+                display_name: "second".to_owned(),
+                frame_index: 0,
+                instance_number: Some(2),
+                instance_creation_time: None,
+                sort_position: Some(1.0),
+            });
+        let context = egui::Context::default();
+        let mut app = DicronApp {
+            dicom_index: Some(index),
+            ..Default::default()
+        };
+        assert!(app.load_slice_by_indices(&context, 0, 0, 0, 0));
+        show_row(&context, &mut app, Vec::new());
+        let (shown, _) = show_row(&context, &mut app, Vec::new());
+        let centre = |label: &str| {
+            shown
+                .iter()
+                .find(|(text, _)| text == label)
+                .unwrap_or_else(|| panic!("{label} is shown"))
+                .1
+                .center()
+        };
+
+        app.panel_layout.viewer_covered_by = Some(ResizeSide::Left);
+        let (collapsed, _) = show_row(&context, &mut app, Vec::new());
+        assert_eq!(collapsed, shown);
+        assert!(click(&context, &mut app, centre("Reset Display")).is_none());
+        click(&context, &mut app, centre("Play"));
+        assert!(!app.playback.enabled);
+
+        app.panel_layout.viewer_covered_by = None;
+        // egui finds what a press hits among the widgets of the frame before.
+        let (restored, _) = show_row(&context, &mut app, Vec::new());
+        assert_eq!(restored, shown);
+        assert!(matches!(
+            click(&context, &mut app, centre("Reset Display")),
+            Some(ViewerControlAction::ResetView)
+        ));
+        click(&context, &mut app, centre("Play"));
+        assert!(app.playback.enabled);
+    }
 }

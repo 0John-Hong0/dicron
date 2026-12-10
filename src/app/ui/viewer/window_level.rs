@@ -187,6 +187,8 @@ impl DicronApp {
             .decoded_cache
             .get(&path, frame_index)?
             .frame
+            .as_ref()
+            .ok()?
             .full_dynamic_window()?;
 
         Some(WindowLevel {
@@ -226,6 +228,13 @@ impl DicronApp {
 
     pub(in crate::app) fn show_edit_windowing_dialog(&mut self, context: &egui::Context) {
         if !self.edit_windowing_dialog.open {
+            return;
+        }
+        // The dialog edits the window of the frame on screen. One with no
+        // window, as when autoplay reaches a frame that cannot be decoded,
+        // closes it before a window can be saved for a frame that has none.
+        if !self.window_level.is_available() {
+            self.edit_windowing_dialog.open = false;
             return;
         }
 
@@ -397,5 +406,29 @@ mod tests {
         );
         assert!(state.customized);
         assert_eq!(state.active_preset_label(), "Custom");
+    }
+
+    /// The window dialog edits the window of the frame on screen. When
+    /// autoplay moves onto a frame that cannot be decoded while it is open,
+    /// it closes at the next frame, and no window is saved for the series.
+    #[test]
+    fn the_window_dialog_closes_on_a_frame_that_cannot_be_decoded() {
+        use crate::app::actions::loading_tests::app_with_video_slice;
+
+        let context = eframe::egui::Context::default();
+        let (mut app, _image, _video) = app_with_video_slice("window-dialog");
+        assert!(app.load_slice_by_indices(&context, 0, 0, 0, 0));
+        app.open_edit_windowing_dialog();
+        assert!(app.edit_windowing_dialog.open);
+        app.playback.loop_mode = crate::app::state::PlaybackLoopMode::Loop;
+        app.advance_autoplay(&context, 2);
+        assert!(app.undisplayable_frame.is_some());
+
+        let _ = context.run_ui(eframe::egui::RawInput::default(), |ui| {
+            app.show_edit_windowing_dialog(ui.ctx());
+        });
+
+        assert!(!app.edit_windowing_dialog.open);
+        assert!(app.window_level.by_series.is_empty());
     }
 }

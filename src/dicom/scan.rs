@@ -10,7 +10,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
-use dicom_core::{Length, Tag, VR};
+use dicom_core::{DataElementHeader, Length, Tag, VR};
 use dicom_dictionary_std::{tags, uids};
 use dicom_encoding::decode::{self, Decode};
 use dicom_encoding::text::SpecificCharacterSet;
@@ -28,6 +28,7 @@ use walkdir::WalkDir;
 
 use super::index::{DicomIndexBuilder, DicomIndexEntry, DicomIndexMetadata, PixelDataExtent};
 use super::model::DicomIndex;
+use super::pixels::video_codec;
 use super::text_encoding::{
     AutoEncodingEvidence, MAX_DETECTION_TEXT_VALUE_BYTES, TextEncoding,
     declared_extension_character_set,
@@ -412,6 +413,58 @@ fn open_dicom_file_with_assumed_charset(
     file_path: &Path,
     assumed_charset: SpecificCharacterSet,
 ) -> Result<OpenedDicomFile> {
+    Ok(OpenedDicomFile {
+        object: read_data_set(file_path, assumed_charset, None)?,
+        original_meta: read_original_file_meta(file_path)?,
+    })
+}
+
+/// Reads the elements of a file's data set that come before its top-level
+/// Pixel Data, for a file whose whole data set cannot be read, such as one
+/// whose pixel data runs past the end of the file. The declared lengths of
+/// these elements are checked as the full open checks them.
+pub(crate) fn open_dicom_header_with_encoding(
+    file_path: &Path,
+    text_encoding: TextEncoding,
+) -> Result<OpenedDicomFile> {
+    let header_length = data_set_length_before_pixel_data(file_path)?;
+    let assumed_charset = resolve_assumed_charset(file_path, text_encoding);
+    Ok(OpenedDicomFile {
+        object: read_data_set(file_path, assumed_charset, Some(header_length))?,
+        // The file is damaged already: a file meta group that cannot be read
+        // as it is declared is left out rather than hiding the other tags.
+        original_meta: read_original_file_meta(file_path).ok().flatten(),
+    })
+}
+
+/// Reads the elements of a file's data set that come before its top-level
+/// Pixel Data, leaving the pixel data unread, to show the file's tags alone.
+/// A deflated data set can only be read whole, and is.
+pub(crate) fn open_dicom_tags_with_encoding(
+    file_path: &Path,
+    text_encoding: TextEncoding,
+) -> Result<OpenedDicomFile> {
+    let DatasetSource {
+        transfer_syntax_uid,
+        ..
+    } = open_dataset_source(file_path)?;
+    let deflated = TransferSyntaxRegistry
+        .get(&transfer_syntax_uid)
+        .is_some_and(|transfer_syntax| matches!(transfer_syntax.codec(), Codec::Dataset(Some(_))));
+
+    if deflated {
+        open_dicom_file_with_encoding(file_path, text_encoding)
+    } else {
+        open_dicom_header_with_encoding(file_path, text_encoding)
+    }
+}
+
+/// Reads the data set of a file, or only its first `length` bytes.
+fn read_data_set(
+    file_path: &Path,
+    assumed_charset: SpecificCharacterSet,
+    length: Option<u64>,
+) -> Result<DefaultDicomObject> {
     let DatasetSource {
         reader,
         transfer_syntax_uid,
@@ -420,17 +473,21 @@ fn open_dicom_file_with_assumed_charset(
     let transfer_syntax = TransferSyntaxRegistry
         .get(&transfer_syntax_uid)
         .with_context(|| format!("unsupported DICOM transfer syntax {transfer_syntax_uid}"))?;
-    let object =
-        InMemDicomObject::read_dataset_with_ts_cs(reader, transfer_syntax, assumed_charset)?;
-    let object = match file_meta {
+    let object = match length {
+        Some(length) => InMemDicomObject::read_dataset_with_ts_cs(
+            reader.take(length),
+            transfer_syntax,
+            assumed_charset,
+        )?,
+        None => {
+            InMemDicomObject::read_dataset_with_ts_cs(reader, transfer_syntax, assumed_charset)?
+        }
+    };
+    Ok(match file_meta {
         Some(meta) => object.with_exact_meta(meta),
         None => {
             object.with_meta(FileMetaTableBuilder::new().transfer_syntax(transfer_syntax_uid))?
         }
-    };
-    Ok(OpenedDicomFile {
-        object,
-        original_meta: read_original_file_meta(file_path)?,
     })
 }
 
@@ -470,6 +527,44 @@ fn ensure_declared_lengths_fit_file(file_path: &Path) -> Result<()> {
     }
 }
 
+/// How many bytes of a file's data set come before its top-level Pixel Data
+/// element, with the declared lengths of the elements before it checked as
+/// the full open checks them. A deflated data set is not measured: it can
+/// only be read whole.
+fn data_set_length_before_pixel_data(file_path: &Path) -> Result<u64> {
+    let DatasetSource {
+        mut reader,
+        transfer_syntax_uid,
+        ..
+    } = open_dataset_source(file_path)?;
+    let transfer_syntax = TransferSyntaxRegistry
+        .get(&transfer_syntax_uid)
+        .with_context(|| format!("unsupported DICOM transfer syntax {transfer_syntax_uid}"))?;
+    ensure!(
+        matches!(
+            transfer_syntax.codec(),
+            Codec::None | Codec::EncapsulatedPixelData(..)
+        ),
+        "a deflated DICOM data set can only be read whole"
+    );
+    let data_set_start = reader.stream_position()?;
+    let file_length = reader.get_ref().metadata()?.len();
+    let mut tokens = LazyDataSetReader::new_with_ts(&mut reader, transfer_syntax)?;
+    let pixel_data = ensure_value_lengths_fit(&mut tokens, Some(file_length))?;
+    drop(tokens);
+    ensure!(pixel_data.is_some(), "the DICOM data set has no pixel data");
+    // The walk stops after the Pixel Data element header, whose size, with or
+    // without a value representation, is as the transfer syntax encodes it.
+    let header_length = transfer_syntax
+        .encoder_for::<Vec<u8>>()
+        .context("unsupported DICOM data set encoding")?
+        .encode_element_header(
+            &mut Vec::new(),
+            DataElementHeader::new(tags::PIXEL_DATA, VR::OB, Length::UNDEFINED),
+        )?;
+    Ok(reader.stream_position()? - header_length as u64 - data_set_start)
+}
+
 /// Checks the data set of a file that is not deflated. Top-level pixel data
 /// is passed by seeking, and the walk resumes after it.
 fn ensure_file_value_lengths_fit(
@@ -484,7 +579,12 @@ fn ensure_file_value_lengths_fit(
         let value_start = reader.stream_position()?;
         let value_end = match pixel_data {
             None => return Ok(()),
-            Some(PixelDataHeader::Native { length }) => value_start + u64::from(length),
+            Some(PixelDataHeader::Native { length }) => {
+                ensure_value_fits_file(length, value_start, file_length, || {
+                    format!("DICOM element {}", tags::PIXEL_DATA)
+                })?;
+                value_start + u64::from(length)
+            }
             Some(PixelDataHeader::Encapsulated) => {
                 let items = read_pixel_data_items(reader.get_mut(), value_start, file_length)?;
                 if let Some(overrun) = items.overrun {
@@ -502,8 +602,8 @@ fn ensure_file_value_lengths_fit(
 /// Checks each defined value length that `tokens` reads and skips the value.
 /// With the `file_length` of a file, a value must fit in the bytes left in
 /// the file, and the walk stops at the top-level PixelData, which it returns
-/// for the caller to pass. Without one, the stream is inflated data, and each
-/// value is read through and must not end the stream early.
+/// for the caller to check and pass. Without one, the stream is inflated
+/// data, and each value is read through and must not end the stream early.
 fn ensure_value_lengths_fit<S>(
     tokens: &mut LazyDataSetReader<S>,
     file_length: Option<u64>,
@@ -539,12 +639,12 @@ where
         };
         match file_length {
             Some(file_length) => {
-                ensure_value_fits_file(value_length, decoder.position(), file_length, value_name)?;
                 if sequence_depth == 0 && value_tag == Some(tags::PIXEL_DATA) {
                     return Ok(Some(PixelDataHeader::Native {
                         length: value_length,
                     }));
                 }
+                ensure_value_fits_file(value_length, decoder.position(), file_length, value_name)?;
                 decoder.skip_bytes(value_length)?;
             }
             None => {
@@ -992,11 +1092,17 @@ fn scan_dicom_file(file_path: &Path, text_encoding: TextEncoding) -> Result<Scan
             scan_seekable_dataset(reader, transfer_syntax, assumed_charset)?
         }
     };
-    let index_entry = DicomIndexEntry::from_metadata(
-        file_path,
-        scanned_metadata.metadata,
-        scanned_metadata.pixel_data,
-    );
+    // A video's frames cannot be decoded one by one, so it is one item
+    // however many frames or fragments it declares.
+    let pixel_data = if video_codec(&transfer_syntax_uid).is_some() {
+        scanned_metadata
+            .pixel_data
+            .map(|_| PixelDataExtent::VideoStream)
+    } else {
+        scanned_metadata.pixel_data
+    };
+    let index_entry =
+        DicomIndexEntry::from_metadata(file_path, scanned_metadata.metadata, pixel_data);
     Ok(ScannedDicomFile { index_entry })
 }
 
@@ -2447,6 +2553,46 @@ mod tests {
         assert_eq!(slice_count, 2);
     }
 
+    /// A video is one item, however many frames it declares and however
+    /// many fragments its stream is split into: Dicron cannot decode its
+    /// frames one by one. Other compressed pixel data keeps an item per
+    /// fragment.
+    #[test]
+    fn video_files_are_one_item() {
+        let path = temporary_file_path("video-items");
+        write_encapsulated_frames(&path, "90", vec![vec![0x47; 188]; 13]);
+        let jpeg_items = indexed_slice_count(&path);
+        let video_items: Vec<_> = [
+            "1.2.840.10008.1.2.4.100",
+            "1.2.840.10008.1.2.4.102",
+            "1.2.840.10008.1.2.4.106.1",
+            "1.2.840.10008.1.2.4.107",
+            "1.2.840.10008.1.2.4.108",
+        ]
+        .into_iter()
+        .map(|transfer_syntax| {
+            let mut object = dicom_object::open_file(&path).unwrap();
+            object.update_meta(|meta| meta.transfer_syntax = transfer_syntax.to_owned());
+            object.write_to_file(&path).unwrap();
+            let index = build_for_file(&path).unwrap();
+            let slices = &index.patients[0].studies[0].series_groups[0].slices;
+            (
+                transfer_syntax,
+                slices
+                    .iter()
+                    .map(|slice| slice.frame_index)
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect();
+
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(jpeg_items, 13);
+        for (transfer_syntax, frame_indices) in video_items {
+            assert_eq!(frame_indices, [0], "{transfer_syntax}");
+        }
+    }
+
     /// The full open used to set aside four times the declared Basic Offset
     /// Table length, about 1.2 GB here, before failing at the end of the file.
     #[test]
@@ -2488,6 +2634,156 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "pixel data fragment 2 declares 4 bytes, but only 2 remain in the file"
+        );
+    }
+
+    /// The value of `tag` among the tags a file read for display shows.
+    fn shown_value(file: &super::super::pixels::DicomFile, tag: &str) -> Option<String> {
+        file.metadata
+            .all_items
+            .iter()
+            .find(|item| item.tag == tag)
+            .map(|item| item.value.clone())
+    }
+
+    /// A file whose pixel data declares more bytes than it holds loses its
+    /// image, but the tags before the pixel data read as in a whole file, in
+    /// explicit and implicit VR alike, and the reason is the full open's,
+    /// which still refuses the file.
+    #[test]
+    fn a_file_whose_pixel_data_runs_past_its_end_still_reads_its_tags() {
+        for (transfer_syntax, pixel_data_header) in [
+            (
+                uids::EXPLICIT_VR_LITTLE_ENDIAN,
+                &[0xE0, 0x7F, 0x10, 0x00, b'O', b'B', 0, 0][..],
+            ),
+            (
+                uids::IMPLICIT_VR_LITTLE_ENDIAN,
+                &[0xE0, 0x7F, 0x10, 0x00][..],
+            ),
+        ] {
+            let path = temporary_file_path("pixel-data-past-the-end");
+            write_native_frames(&path, 1, "1", vec![0, 0]);
+            let mut object = dicom_object::open_file(&path).unwrap();
+            object.put_element(DataElement::new(
+                tags::PATIENT_NAME,
+                VR::PN,
+                PrimitiveValue::from("Doe^Jane"),
+            ));
+            object.update_meta(|meta| meta.transfer_syntax = transfer_syntax.to_owned());
+            object.write_to_file(&path).unwrap();
+            patch_length(&path, pixel_data_header, pixel_data_header.len(), 1000);
+
+            let file = crate::dicom::read_dicom_file_with_encoding(&path, TextEncoding::Auto);
+            let open_error = open_dicom_file(&path).err().map(|error| error.to_string());
+
+            std::fs::remove_file(path).unwrap();
+            let file = file.unwrap();
+            assert_eq!(
+                shown_value(&file, "(0010,0010)").as_deref(),
+                Some("Doe^Jane"),
+                "{transfer_syntax}"
+            );
+            assert_eq!(shown_value(&file, "(0008,0060)").as_deref(), Some("CT"));
+            let reason =
+                "DICOM element (7FE0,0010) declares 1000 bytes, but only 2 remain in the file";
+            assert_eq!(
+                file.decode_frame(0).err(),
+                Some(crate::dicom::UndisplayableFrame::Unreadable(
+                    reason.to_owned()
+                )),
+                "{transfer_syntax}"
+            );
+            assert_eq!(open_error.as_deref(), Some(reason));
+        }
+    }
+
+    /// The tags read before damaged pixel data are decoded with the text
+    /// encoding the user chose, as those of a whole file are.
+    #[test]
+    fn tags_before_damaged_pixel_data_keep_the_chosen_text_encoding() {
+        let path = temporary_file_path("pixel-data-past-the-end-korean");
+        let raw_name = TextEncoding::KoreanEucKr
+            .assumed_character_set()
+            .encode("홍길동")
+            .unwrap();
+        write_test_object_with_raw_patient_name(&path, None, &raw_name);
+        patch_length(&path, &[0xE0, 0x7F, 0x10, 0x00, b'O', b'B', 0, 0], 8, 1000);
+
+        let file = crate::dicom::read_dicom_file_with_encoding(&path, TextEncoding::KoreanEucKr);
+
+        std::fs::remove_file(path).unwrap();
+        let file = file.unwrap();
+        assert_eq!(shown_value(&file, "(0010,0010)").as_deref(), Some("홍길동"));
+        assert_eq!(
+            file.metadata.overlay.patient_label.as_deref(),
+            Some("홍길동")
+        );
+        assert!(file.decode_frame(0).is_err());
+    }
+
+    /// A JPEG file whose second fragment runs past the end of the file, and
+    /// whose file meta group length leaves out part of its last element, as
+    /// some archived files do, is listed and still reads the tags of its data
+    /// set. Its file meta group, unreadable as declared, is left out.
+    #[test]
+    fn a_fragment_past_the_end_and_a_short_file_meta_group_still_read_the_data_set_tags() {
+        let path = temporary_file_path("fragment-past-the-end");
+        let fragment = vec![0xFF, 0xD8, 0xFF, 0xD9];
+        let mut bytes = write_encapsulated_frames(&path, "2", vec![fragment.clone(), fragment]);
+        // Drop the sequence delimiter and the last two bytes of the second fragment.
+        bytes.truncate(bytes.len() - 10);
+        let group_length = u32::from_le_bytes(bytes[140..144].try_into().unwrap());
+        bytes[140..144].copy_from_slice(&(group_length - 4).to_le_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+
+        let slice_count = indexed_slice_count(&path);
+        let file = crate::dicom::read_dicom_file_with_encoding(&path, TextEncoding::Auto);
+
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(slice_count, 1);
+        let file = file.unwrap();
+        assert_eq!(shown_value(&file, "(0008,0060)").as_deref(), Some("CT"));
+        assert!(
+            file.metadata
+                .all_items
+                .iter()
+                .all(|item| !item.tag.starts_with("(0002,")),
+            "the file meta group is shown"
+        );
+        assert_eq!(
+            file.decode_frame(0).err(),
+            Some(crate::dicom::UndisplayableFrame::Unreadable(
+                "pixel data fragment 2 declares 4 bytes, but only 2 remain in the file".to_owned()
+            ))
+        );
+    }
+
+    /// When the elements before the pixel data cannot be read either, the
+    /// file still fails to open, with the full open's reason.
+    #[test]
+    fn a_file_damaged_before_its_pixel_data_still_fails_to_open() {
+        let path = temporary_file_path("damaged-before-pixel-data");
+        write_test_object(&path, true);
+        let mut object = dicom_object::open_file(&path).unwrap();
+        object.put_element(DataElement::new(
+            tags::PATIENT_NAME,
+            VR::PN,
+            PrimitiveValue::from("Doe^Jane"),
+        ));
+        object
+            .update_meta(|meta| meta.transfer_syntax = uids::IMPLICIT_VR_LITTLE_ENDIAN.to_owned());
+        object.write_to_file(&path).unwrap();
+        patch_length(&path, &[0x10, 0x00, 0x10, 0x00, 8, 0, 0, 0], 4, 0xFFFF_FFF0);
+
+        let file = crate::dicom::read_dicom_file_with_encoding(&path, TextEncoding::Auto);
+
+        std::fs::remove_file(path).unwrap();
+        let error = format!("{:#}", file.err().expect("the damaged file opened"));
+        assert!(error.starts_with("could not open DICOM file "), "{error}");
+        assert!(
+            error.contains(": DICOM element (0010,0010) declares 4294967280 bytes, but only "),
+            "{error}"
         );
     }
 
@@ -3428,6 +3724,74 @@ mod tests {
         });
     }
 
+    /// How the full open refuses the damaged file at `path`, and what the
+    /// viewer shows for it: the Modality among the tags and the reason there
+    /// is no image, or the error when nothing can be shown.
+    fn open_damaged(
+        path: &Path,
+    ) -> (
+        String,
+        Result<(Option<String>, crate::dicom::UndisplayableFrame), String>,
+    ) {
+        let refusal = format!(
+            "{:#}",
+            open_dicom_file(path).expect_err("the full open read the file")
+        );
+        let shown = crate::dicom::read_dicom_file_with_encoding(path, TextEncoding::Auto)
+            .map(|file| {
+                let reason = file.decode_frame(0).err().expect("the frame decoded");
+                (shown_value(&file, "(0008,0060)"), reason)
+            })
+            .map_err(|error| format!("{error:#}"));
+        (refusal, shown)
+    }
+
+    /// Damage in the file meta group leaves the data set readable: its tags
+    /// show, with the image said to be damaged and the full open's refusal
+    /// behind it. Damage in the data set before its pixel data leaves nothing
+    /// to show, and the refusal is the error.
+    fn assert_shown_after_refusal(
+        refusal: &str,
+        shown: Result<(Option<String>, crate::dicom::UndisplayableFrame), String>,
+        data_set_readable: bool,
+    ) {
+        if data_set_readable {
+            let (modality, reason) = shown.expect("the data set's tags were not read");
+            assert_eq!(modality.as_deref(), Some("CT"));
+            assert_eq!(
+                reason.to_string(),
+                "This image seems to be damaged, so it can't be displayed."
+            );
+            assert_eq!(reason.detail(), Some(refusal));
+        } else {
+            let error = shown.expect_err("the damaged data set was read");
+            assert!(error.ends_with(refusal), "{error}");
+        }
+    }
+
+    /// Damage in the file meta group alone, here a group length that leaves
+    /// out part of its last element, refuses the full open, though the data
+    /// set and its pixel data are whole. The file is listed, its data set's
+    /// tags show, and the refusal, which names the file meta element, is the
+    /// reason there is no image.
+    #[test]
+    fn damage_in_the_file_meta_group_alone_shows_the_tags_and_names_it() {
+        let path = temporary_file_path("short-file-meta-group");
+        write_native_frames(&path, 1, "1", vec![7, 0]);
+        let mut bytes = std::fs::read(&path).unwrap();
+        let group_length = u32::from_le_bytes(bytes[140..144].try_into().unwrap());
+        bytes[140..144].copy_from_slice(&(group_length - 4).to_le_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+
+        let slice_count = indexed_slice_count(&path);
+        let (refusal, shown) = open_damaged(&path);
+
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(slice_count, 1);
+        assert!(refusal.contains("(0002,"), "{refusal}");
+        assert_shown_after_refusal(&refusal, shown, true);
+    }
+
     /// dicom-object reads nested sequences recursively, so selecting such a
     /// file used to overflow the stack of the loader thread and abort the app:
     /// from about 270 levels on a 2 MiB thread in a debug build. The scan does
@@ -3448,15 +3812,15 @@ mod tests {
                 }
 
                 let slice_count = indexed_slice_count(&path);
-                let loaded = crate::dicom::load_dicom_frame(&path, 0);
+                let (refusal, shown) = open_damaged(&path);
 
                 std::fs::remove_file(path).unwrap();
                 assert_eq!(slice_count, 1, "depth {depth}, in file meta {in_file_meta}");
-                let error = format!("{:#}", loaded.err().unwrap());
                 assert!(
-                    error.ends_with(&expected_error),
-                    "depth {depth}, in file meta {in_file_meta}: {error}"
+                    refusal.ends_with(&expected_error),
+                    "depth {depth}, in file meta {in_file_meta}: {refusal}"
                 );
+                assert_shown_after_refusal(&refusal, shown, in_file_meta);
             }
         };
         check(super::MAX_SEQUENCE_DEPTH + 1);
@@ -3931,14 +4295,14 @@ mod tests {
                 insert_before_header(&path, &EXPLICIT_SAMPLES_PER_PIXEL, &nesting);
             }
 
-            let loaded = crate::dicom::load_dicom_frame(&path, 0);
+            let (refusal, shown) = open_damaged(&path);
 
             std::fs::remove_file(path).unwrap();
-            let error = format!("{:#}", loaded.err().unwrap());
             assert!(
-                error.ends_with(&expected_error),
-                "in file meta {in_file_meta}: {error}"
+                refusal.ends_with(&expected_error),
+                "in file meta {in_file_meta}: {refusal}"
             );
+            assert_shown_after_refusal(&refusal, shown, in_file_meta);
         }
     }
 
@@ -4082,17 +4446,17 @@ mod tests {
         std::fs::write(&path, bytes).unwrap();
 
         let slice_count = indexed_slice_count(&path);
-        let loaded = crate::dicom::load_dicom_frame(&path, 0);
+        let (refusal, shown) = open_damaged(&path);
 
         std::fs::remove_file(path).unwrap();
         assert_eq!(slice_count, 1);
-        let error = format!("{:#}", loaded.err().unwrap());
         assert!(
-            error.ends_with(&format!(
+            refusal.ends_with(&format!(
                 "DICOM element (0008,1155) declares 67108864 bytes, but only {remaining_length} remain in the file"
             )),
-            "{error}"
+            "{refusal}"
         );
+        assert_shown_after_refusal(&refusal, shown, true);
     }
 
     /// Writes the test image with a private (0002,0099) value of

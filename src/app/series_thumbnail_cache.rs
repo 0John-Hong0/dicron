@@ -365,6 +365,44 @@ mod tests {
         assert!(!cache.failed.contains(&key));
     }
 
+    /// A series of a file whose pixels cannot be decoded settles on the
+    /// "No preview" placeholder after one attempt, rather than loading
+    /// forever or trying again on later frames.
+    #[test]
+    fn an_undecodable_series_settles_on_no_preview() {
+        use crate::app::actions::loading_tests::{temporary_file, write_undecodable_dicom};
+
+        let video = temporary_file("thumbnail-video");
+        write_undecodable_dicom(
+            &video,
+            dicom_dictionary_std::uids::HEVCMP51,
+            "Video^Patient",
+        );
+        let slices = [slice(video.to_str().unwrap(), 0)];
+        let mut cache = SeriesThumbnailCache::default();
+        let context = egui::Context::default();
+        let key = (0, 0, 0);
+
+        cache.request(&context, key, &slices);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while cache.pending.contains_key(&key) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the preview never settled"
+            );
+            cache.poll(&context);
+            thread::sleep(std::time::Duration::from_millis(1));
+        }
+
+        assert!(cache.failed(key));
+        assert!(cache.texture(key).is_none());
+        cache.request(&context, key, &slices);
+        assert!(
+            cache.pending.is_empty(),
+            "a failed preview is not requested again"
+        );
+    }
+
     #[test]
     fn a_failed_middle_slice_retries_the_first_slice_once() {
         let mut cache = SeriesThumbnailCache::default();

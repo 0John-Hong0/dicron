@@ -110,15 +110,40 @@ pub(super) fn show(app: &mut DicronApp, ui: &mut egui::Ui) {
 
             show_viewer_overlays(app, ui, viewer_rect, image_rect, loaded_image.source_size);
         }
+    } else if let Some(reason) = &app.undisplayable_frame {
+        // A selected frame that cannot be shown says why in the image's place,
+        // with the error behind it on hover.
+        let message_rect = paint_viewer_message(ui, viewer_rect, &reason.to_string());
+        if let Some(detail) = reason.detail() {
+            ui.interact(
+                message_rect,
+                ui.id().with("undisplayable_frame_detail"),
+                egui::Sense::hover(),
+            )
+            .on_hover_text(detail);
+        }
     } else {
-        ui.painter().text(
-            viewer_rect.center(),
-            egui::Align2::CENTER_CENTER,
-            "Open a DICOM file or folder.",
-            egui::FontId::proportional(16.0),
-            ui.visuals().text_color(),
-        );
+        paint_viewer_message(ui, viewer_rect, "Open a DICOM file or folder.");
     }
+}
+
+/// A message centred in the viewer in place of an image, its lines wrapped
+/// to the viewer's width. Returns where it was painted.
+fn paint_viewer_message(ui: &egui::Ui, viewer_rect: egui::Rect, message: &str) -> egui::Rect {
+    let color = ui.visuals().text_color();
+    let mut job = egui::text::LayoutJob::simple(
+        message.to_owned(),
+        egui::FontId::proportional(16.0),
+        color,
+        (viewer_rect.width() - OVERLAY_MARGIN * 2.0).max(1.0),
+    );
+    job.halign = egui::Align::Center;
+    let galley = ui.painter().layout_job(job);
+    let rect = egui::Align2::CENTER_CENTER.anchor_size(viewer_rect.center(), galley.size());
+
+    ui.painter()
+        .galley(rect.min - galley.rect.min.to_vec2(), galley, color);
+    rect
 }
 
 fn handle_viewport_transform(
@@ -383,7 +408,7 @@ fn pixel_probe_overlay_text(
     )?;
     let (path, frame_index) = app.current_frame_key.as_ref()?;
     let entry = app.decoded_cache.peek(path, *frame_index)?;
-    let value = entry.frame.pixel_probe(x, y)?;
+    let value = entry.frame.as_ref().ok()?.pixel_probe(x, y)?;
 
     Some(match value {
         PixelProbeValue::Monochrome(value) => {
@@ -902,6 +927,183 @@ mod tests {
             probed_pixel(&context, &mut app, image_rect, egui::vec2(0.9999, 0.5)),
             "X: 8199 Y: 0"
         );
+    }
+
+    /// A frame that cannot be decoded is said in the image's place, in the
+    /// viewer's message style and wrapped to a narrow viewer, while the tags
+    /// panel beside it lists the file's tags.
+    #[test]
+    fn an_undecodable_frame_says_why_in_the_images_place_beside_its_tags() {
+        use crate::app::actions::loading_tests::{
+            H264_MESSAGE, temporary_file, write_undecodable_dicom,
+        };
+
+        let context = egui::Context::default();
+        let path = temporary_file("viewport-undecodable");
+        write_undecodable_dicom(&path, uids::MPEG4HP41, "Video^Patient");
+        let mut app = crate::app::DicronApp {
+            dicom_index: crate::dicom::build_for_file(&path).ok(),
+            ..Default::default()
+        };
+        assert!(app.load_slice_by_indices(&context, 0, 0, 0, 0));
+
+        for viewer_width in [600.0, 240.0] {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(viewer_width + 300.0, 400.0),
+                )),
+                ..Default::default()
+            };
+            let output = context.run_ui(input, |ui| {
+                egui::Panel::right("test_tags")
+                    .exact_size(300.0)
+                    .show_inside(ui, |ui| {
+                        crate::app::ui::metadata_panel::show(ui, &mut app.metadata);
+                    });
+                egui::CentralPanel::default().show_inside(ui, |ui| super::show(&mut app, ui));
+            });
+
+            let viewer =
+                egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(viewer_width, 400.0));
+            let mut texts = Vec::new();
+            let mut viewer_meshes = 0;
+            let mut stack: Vec<_> = output
+                .shapes
+                .into_iter()
+                .map(|clipped| clipped.shape)
+                .collect();
+            while let Some(shape) = stack.pop() {
+                match shape {
+                    egui::Shape::Vec(nested) => stack.extend(nested),
+                    egui::Shape::Text(text) => texts.push(text),
+                    egui::Shape::Mesh(mesh) if mesh.calc_bounds().intersects(viewer) => {
+                        viewer_meshes += 1;
+                    }
+                    _ => {}
+                }
+            }
+            let message = texts
+                .iter()
+                .find(|text| text.galley.text() == H264_MESSAGE)
+                .expect("the reason is shown");
+            let bounds = message.visual_bounding_rect();
+            assert!(viewer.contains_rect(bounds), "{viewer_width}: {bounds:?}");
+            assert!(
+                (bounds.center().x - viewer.center().x).abs() < 1.0,
+                "{viewer_width}: {bounds:?}"
+            );
+            assert_eq!(message.galley.rows.len() > 1, viewer_width < 400.0);
+            assert_eq!(
+                message.galley.job.sections[0].format.font_id,
+                egui::FontId::proportional(16.0)
+            );
+            assert_eq!(
+                message.fallback_color,
+                context.global_style().visuals.text_color()
+            );
+            assert!(
+                texts
+                    .iter()
+                    .any(|text| text.galley.text() == "Video^Patient")
+            );
+            assert_eq!(viewer_meshes, 0, "no image is painted");
+        }
+    }
+
+    /// The text shapes of a frame, from every layer.
+    fn text_shapes(output: egui::FullOutput) -> Vec<egui::epaint::TextShape> {
+        let mut texts = Vec::new();
+        let mut stack: Vec<_> = output
+            .shapes
+            .into_iter()
+            .map(|clipped| clipped.shape)
+            .collect();
+        while let Some(shape) = stack.pop() {
+            match shape {
+                egui::Shape::Vec(nested) => stack.extend(nested),
+                egui::Shape::Text(text) => texts.push(text),
+                _ => {}
+            }
+        }
+        texts
+    }
+
+    /// A frame of a file cut short says it seems to be damaged, centred in a
+    /// narrow viewer and wrapped as other viewer messages are, without the
+    /// error. The error shows when the pointer rests on the message, and not
+    /// when it rests elsewhere in the viewer.
+    #[test]
+    fn a_damaged_frame_says_so_with_its_error_on_hover() {
+        use crate::app::actions::loading_tests::{
+            DAMAGED_MESSAGE, cut_pixel_data_short, temporary_file, write_single_pixel_dicom,
+        };
+
+        let context = egui::Context::default();
+        let path = temporary_file("viewport-damaged");
+        write_single_pixel_dicom(&path);
+        cut_pixel_data_short(&path);
+        let mut app = crate::app::DicronApp {
+            dicom_index: crate::dicom::build_for_file(&path).ok(),
+            ..Default::default()
+        };
+        assert!(app.load_slice_by_indices(&context, 0, 0, 0, 0));
+        let detail = app
+            .undisplayable_frame
+            .as_ref()
+            .unwrap()
+            .detail()
+            .unwrap()
+            .to_owned();
+        assert!(
+            detail.contains("(7FE0,0010) declares 1000 bytes"),
+            "{detail}"
+        );
+        let viewer = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(240.0, 400.0));
+        // A frame at `time`, after the pointer moves to `pointer`, if it does.
+        let mut frame = |pointer: Option<egui::Pos2>, time: f64| {
+            let input = egui::RawInput {
+                screen_rect: Some(viewer),
+                time: Some(time),
+                events: pointer.map(egui::Event::PointerMoved).into_iter().collect(),
+                ..Default::default()
+            };
+            text_shapes(context.run_ui(input, |ui| {
+                egui::CentralPanel::default().show_inside(ui, |ui| super::show(&mut app, ui));
+            }))
+        };
+
+        let texts = frame(Some(egui::pos2(5.0, 5.0)), 0.0);
+        let message = texts
+            .iter()
+            .find(|text| text.galley.text() == DAMAGED_MESSAGE)
+            .expect("the message is shown");
+        let bounds = message.visual_bounding_rect();
+        assert!(viewer.contains_rect(bounds), "{bounds:?}");
+        assert!(
+            (bounds.center().x - viewer.center().x).abs() < 1.0,
+            "{bounds:?}"
+        );
+        assert!(message.galley.rows.len() > 1, "the message is wrapped");
+        assert_eq!(
+            message.galley.job.sections[0].format.font_id,
+            egui::FontId::proportional(16.0)
+        );
+
+        // The pointer rests on the message, then elsewhere, past the
+        // tooltip delay each time.
+        for (start, pointer, error_shown) in [
+            (1.0, bounds.center(), true),
+            (10.0, egui::pos2(5.0, 5.0), false),
+        ] {
+            frame(Some(pointer), start);
+            let shown = [0.5, 1.0, 2.0, 3.0].into_iter().any(|wait| {
+                frame(None, start + wait)
+                    .iter()
+                    .any(|text| text.galley.text() == detail)
+            });
+            assert_eq!(shown, error_shown, "pointer at {pointer:?}");
+        }
     }
 
     #[test]

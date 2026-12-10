@@ -18,11 +18,14 @@ pub(crate) use metadata::{DicomMetadata, DicomOverlayMetadata, MetadataItem, Met
 pub(crate) use model::SeriesGroup;
 pub(crate) use model::{DicomIndex, PatientGroup, SliceItem, StudyGroup};
 pub(crate) use pixels::{
-    DecodedFrame, DicomWindow, DisplayPixels, PixelProbeValue, load_dicom_frame_with_encoding,
-    load_dicom_thumbnail, render_frame,
+    DecodedFrame, DicomWindow, DisplayPixels, PixelProbeValue, UndisplayableFrame,
+    load_dicom_thumbnail, read_dicom_file_with_encoding, read_dicom_tags_with_encoding,
+    render_frame,
 };
 #[cfg(test)]
-pub(crate) use pixels::{load_dicom_frame, monochrome_test_frame, write_rle_test_slice};
+pub(crate) use pixels::{
+    load_dicom_frame, load_dicom_frame_with_encoding, monochrome_test_frame, write_rle_test_slice,
+};
 #[cfg(test)]
 pub(crate) use scan::build_for_file;
 pub(crate) use scan::{

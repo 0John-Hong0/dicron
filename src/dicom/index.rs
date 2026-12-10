@@ -26,6 +26,8 @@ pub(in crate::dicom) enum PixelDataExtent {
     Encapsulated { fragment_count: u32 },
     /// Pixel data the scan read as a stream and did not measure.
     Unmeasured,
+    /// A video stream, whose frames are not indexed one by one.
+    VideoStream,
 }
 
 #[derive(Default)]
@@ -164,6 +166,7 @@ impl DicomIndexMetadata {
             }
             PixelDataExtent::Encapsulated { fragment_count } => fragment_count,
             PixelDataExtent::Unmeasured => MAX_UNMEASURED_FRAME_COUNT,
+            PixelDataExtent::VideoStream => 1,
         }
     }
 }
@@ -171,15 +174,18 @@ impl DicomIndexMetadata {
 pub(in crate::dicom) struct DicomIndexEntry {
     patient_key: String,
     patient_display_name: String,
+    patient_search_text: String,
     study_key: String,
     study_display_name: String,
     study_date: Option<String>,
     study_time: Option<String>,
+    study_search_text: String,
     series_key: String,
     series_display_name: String,
     series_description: Option<String>,
     series_number: Option<i32>,
     modality: Option<String>,
+    series_search_text: String,
     file_path: std::path::PathBuf,
     instance_number: Option<i32>,
     instance_creation_time: Option<InstanceCreationTime>,
@@ -192,6 +198,7 @@ struct SeriesDisplayMetadata {
     description: Option<String>,
     number: Option<i32>,
     modality: Option<String>,
+    search_text: String,
 }
 
 impl DicomIndexEntry {
@@ -263,19 +270,30 @@ impl DicomIndexEntry {
         );
         let series_display_name =
             build_series_display_name(series_number, series_description.as_deref());
+        let patient_search_text = search_text([patient_name.as_deref(), patient_id.as_deref()]);
+        let study_search_text = search_text([study_description.as_deref(), study_date.as_deref()]);
+        let series_number_text = series_number.map(|series_number| series_number.to_string());
+        let series_search_text = search_text([
+            modality.as_deref(),
+            series_description.as_deref(),
+            series_number_text.as_deref(),
+        ]);
 
         Some(Self {
             patient_key,
             patient_display_name,
+            patient_search_text,
             study_key,
             study_display_name,
             study_date,
             study_time,
+            study_search_text,
             series_key,
             series_display_name,
             series_description,
             series_number,
             modality,
+            series_search_text,
             file_path: file_path.to_path_buf(),
             instance_number,
             instance_creation_time,
@@ -290,28 +308,33 @@ impl DicomIndexBuilder {
         let DicomIndexEntry {
             patient_key,
             patient_display_name,
+            patient_search_text,
             study_key,
             study_display_name,
             study_date,
             study_time,
+            study_search_text,
             series_key,
             series_display_name,
             series_description,
             series_number,
             modality,
+            series_search_text,
             file_path,
             instance_number,
             instance_creation_time,
             sort_position,
             number_of_frames,
         } = entry;
-        let patient_index = self.get_or_insert_patient(patient_key, patient_display_name);
+        let patient_index =
+            self.get_or_insert_patient(patient_key, patient_display_name, patient_search_text);
         let study_index = self.get_or_insert_study(
             patient_index,
             study_key,
             study_display_name,
             study_date,
             study_time,
+            study_search_text,
         );
         let series_index = self.get_or_insert_series(
             patient_index,
@@ -322,6 +345,7 @@ impl DicomIndexBuilder {
                 description: series_description,
                 number: series_number,
                 modality,
+                search_text: series_search_text,
             },
         );
 
@@ -348,10 +372,29 @@ impl DicomIndexBuilder {
 
     pub(in crate::dicom) fn into_patients(mut self) -> Vec<PatientGroup> {
         sort_index(&mut self.patients);
+
+        // After sorting, so that each name lines up with its slice.
+        for patient in &mut self.patients {
+            for study in &mut patient.studies {
+                for series in &mut study.series_groups {
+                    series.slice_file_names = series
+                        .slices
+                        .iter()
+                        .map(|slice| file_name_search_text(&slice.path))
+                        .collect();
+                }
+            }
+        }
+
         self.patients
     }
 
-    fn get_or_insert_patient(&mut self, patient_key: String, display_name: String) -> usize {
+    fn get_or_insert_patient(
+        &mut self,
+        patient_key: String,
+        display_name: String,
+        search_text: String,
+    ) -> usize {
         match self.patient_indices.entry(patient_key) {
             Entry::Occupied(entry) => *entry.get(),
             Entry::Vacant(entry) => {
@@ -359,6 +402,7 @@ impl DicomIndexBuilder {
                 entry.insert(index);
                 self.patients.push(PatientGroup {
                     display_name,
+                    search_text,
                     studies: Vec::new(),
                 });
                 index
@@ -373,6 +417,7 @@ impl DicomIndexBuilder {
         display_name: String,
         study_date: Option<String>,
         study_time: Option<String>,
+        search_text: String,
     ) -> usize {
         match self.study_indices.entry((patient_index, study_key)) {
             Entry::Occupied(entry) => *entry.get(),
@@ -383,6 +428,7 @@ impl DicomIndexBuilder {
                     display_name,
                     study_date,
                     study_time,
+                    search_text,
                     series_groups: Vec::new(),
                 });
                 index
@@ -408,6 +454,7 @@ impl DicomIndexBuilder {
                     description,
                     number,
                     modality,
+                    search_text,
                 } = series_metadata;
                 let series_groups =
                     &mut self.patients[patient_index].studies[study_index].series_groups;
@@ -418,7 +465,9 @@ impl DicomIndexBuilder {
                     series_description: description,
                     series_number: number,
                     modality,
+                    search_text,
                     slices: Vec::new(),
+                    slice_file_names: Vec::new(),
                 });
                 index
             }
@@ -485,6 +534,20 @@ fn build_series_display_name(
         Some(series_number) => format!("Series {series_number} - {description}"),
         None => description.to_owned(),
     }
+}
+
+/// Lower-case `fields` on separate lines. A single-line query cannot contain a line break, so it
+/// never matches across two fields.
+fn search_text<'a>(fields: impl IntoIterator<Item = Option<&'a str>>) -> String {
+    let fields: Vec<&str> = fields.into_iter().flatten().collect();
+    fields.join("\n").to_lowercase()
+}
+
+fn file_name_search_text(file_path: &Path) -> String {
+    let file_name = file_path
+        .file_name()
+        .map(|file_name| file_name.to_string_lossy());
+    search_text([file_name.as_deref()])
 }
 
 fn build_slice_display_name(
@@ -981,6 +1044,63 @@ mod tests {
                 .map(|slice| slice.path.as_path())
                 .collect::<Vec<_>>(),
             [Path::new("b"), Path::new("c"), Path::new("a")]
+        );
+    }
+
+    #[test]
+    fn tree_search_texts_hold_the_filtered_fields_in_lower_case() {
+        let mut index_builder = DicomIndexBuilder::default();
+        // Added out of order, so the file names must follow the slices through sorting.
+        for (path, instance_number) in [
+            ("Scans/IM0003.dcm", 3),
+            ("Scans/IM0001.dcm", 1),
+            ("Scans/Im0002.DCM", 2),
+        ] {
+            assert!(add_metadata(
+                &mut index_builder,
+                Path::new(path),
+                DicomIndexMetadata {
+                    patient_id: Some("PID-0001".to_owned()),
+                    patient_name: Some("DOE^Jane".to_owned()),
+                    study_instance_uid: Some("2.25.301".to_owned()),
+                    study_description: Some("Head CT".to_owned()),
+                    study_date: Some("20240115".to_owned()),
+                    study_time: Some("103000".to_owned()),
+                    series_instance_uid: Some("2.25.302".to_owned()),
+                    series_description: Some("Bone Window".to_owned()),
+                    series_number: Some(37),
+                    modality: Some("CT".to_owned()),
+                    instance_number: Some(instance_number),
+                    ..image_metadata()
+                },
+                one_native_frame(),
+            ));
+        }
+        let patients = index_builder.into_patients();
+        let patient = &patients[0];
+        let study = &patient.studies[0];
+        let series = &study.series_groups[0];
+
+        for field in ["doe^jane", "pid-0001"] {
+            assert!(patient.search_text.contains(field), "{field}");
+        }
+        for field in ["head ct", "20240115"] {
+            assert!(study.search_text.contains(field), "{field}");
+        }
+        for field in ["ct", "bone window", "37"] {
+            assert!(series.search_text.contains(field), "{field}");
+        }
+        assert_eq!(
+            series
+                .slices
+                .iter()
+                .map(|slice| slice.instance_number)
+                .collect::<Vec<_>>(),
+            [Some(1), Some(2), Some(3)]
+        );
+        assert_eq!(
+            series.slice_file_names,
+            ["im0001.dcm", "im0002.dcm", "im0003.dcm"]
         );
     }
 }

@@ -10,11 +10,11 @@ use std::time::Duration;
 use eframe::egui;
 
 use super::DicronApp;
-use super::actions::{PreparedFrame, prepare_frame, texture_name};
+use super::actions::{FrameView, prepare_frame, texture_name};
 use super::frame_cache::DecodedCacheEntry;
 use super::state::{ReopenViewState, SliceSelection};
 use super::ui::ViewerImage;
-use crate::dicom::{SliceItem, load_dicom_frame_with_encoding};
+use crate::dicom::{DicomMetadata, SliceItem, read_dicom_file_with_encoding};
 
 #[derive(Default)]
 pub(in crate::app) struct FrameLoadController {
@@ -51,6 +51,8 @@ impl FrameLoadPhase {
 
 enum FrameLoadMessage {
     Progress(FrameLoadPhase),
+    /// The file's tags, read before its pixels are decoded.
+    Tags(Box<DicomMetadata>),
     Finished(Result<Box<ReadyFrame>, String>),
 }
 
@@ -63,8 +65,7 @@ struct FrameLoadRequest {
 
 struct ReadyFrame {
     entry: DecodedCacheEntry,
-    prepared: PreparedFrame,
-    image: ViewerImage,
+    view: FrameView,
 }
 
 impl FrameLoadController {
@@ -113,33 +114,52 @@ impl DicronApp {
 
         thread::spawn(move || {
             let result = (|| {
-                let loaded =
-                    load_dicom_frame_with_encoding(&slice.path, slice.frame_index, text_encoding)
-                        .map_err(|error| format!("Failed to open DICOM: {error:#}"))?;
+                let file = read_dicom_file_with_encoding(&slice.path, text_encoding)
+                    .map_err(|error| format!("Failed to open DICOM: {error:#}"))?;
                 if cancel.load(Ordering::Relaxed) {
                     return Err("Image load cancelled.".to_owned());
                 }
-                let entry = DecodedCacheEntry {
-                    path: slice.path,
-                    frame_index: slice.frame_index,
-                    frame: loaded.frame,
-                    metadata: loaded.metadata,
+                // The tags show while the pixels decode, and stay if they cannot be.
+                let _ = sender.send(FrameLoadMessage::Tags(Box::new(file.metadata.clone())));
+                context.request_repaint();
+                let frame = file.decode_frame(slice.frame_index);
+                if cancel.load(Ordering::Relaxed) {
+                    return Err("Image load cancelled.".to_owned());
+                }
+                let view = match &frame {
+                    Ok(frame) => {
+                        let _ = sender.send(FrameLoadMessage::Progress(FrameLoadPhase::Rendering));
+                        context.request_repaint();
+                        match prepare_frame(frame, saved_window) {
+                            Ok((prepared, pixels)) => {
+                                if cancel.load(Ordering::Relaxed) {
+                                    return Err("Image load cancelled.".to_owned());
+                                }
+                                let _ = sender.send(FrameLoadMessage::Progress(
+                                    FrameLoadPhase::PreparingDisplay,
+                                ));
+                                context.request_repaint();
+                                // ColorImage conversion also scales with the image's pixel count.
+                                let image = ViewerImage::upload(
+                                    &context,
+                                    texture_name(&slice.path),
+                                    pixels,
+                                );
+                                FrameView::Image(prepared, image)
+                            }
+                            Err(error) => FrameView::render_failed(&error),
+                        }
+                    }
+                    Err(reason) => FrameView::Undisplayable(reason.clone()),
                 };
-                let _ = sender.send(FrameLoadMessage::Progress(FrameLoadPhase::Rendering));
-                context.request_repaint();
-                let (prepared, pixels) = prepare_frame(&entry, saved_window)
-                    .map_err(|error| format!("Failed to render DICOM: {error:#}"))?;
-                if cancel.load(Ordering::Relaxed) {
-                    return Err("Image load cancelled.".to_owned());
-                }
-                let _ = sender.send(FrameLoadMessage::Progress(FrameLoadPhase::PreparingDisplay));
-                context.request_repaint();
-                // ColorImage conversion also scales with the image's pixel count.
-                let image = ViewerImage::upload(&context, texture_name(&entry.path), pixels);
                 Ok(Box::new(ReadyFrame {
-                    entry,
-                    prepared,
-                    image,
+                    entry: DecodedCacheEntry {
+                        path: slice.path,
+                        frame_index: slice.frame_index,
+                        frame,
+                        metadata: file.metadata,
+                    },
+                    view,
                 }))
             })();
             if !cancel.load(Ordering::Relaxed) {
@@ -156,6 +176,7 @@ impl DicronApp {
         let result = loop {
             match receiver.try_recv() {
                 Ok(FrameLoadMessage::Progress(phase)) => self.frame_load.phase = Some(phase),
+                Ok(FrameLoadMessage::Tags(metadata)) => self.metadata.replace(*metadata),
                 Ok(FrameLoadMessage::Finished(result)) => break result,
                 Err(TryRecvError::Empty) => {
                     self.frame_load.receiver = Some(receiver);
@@ -175,12 +196,11 @@ impl DicronApp {
         match result {
             Ok(ready) => {
                 self.decoded_cache.insert(ready.entry);
-                self.display_prepared_frame(
+                self.display_frame(
                     request.path,
                     request.frame_index,
                     Some(request.selection),
-                    ready.prepared,
-                    ready.image,
+                    ready.view,
                 );
                 if let Some(state) = request.reopen_view_state {
                     self.viewport_transform = state.viewport_transform;
@@ -190,6 +210,8 @@ impl DicronApp {
                 self.window_level
                     .by_series
                     .remove(&request.selection.series_key());
+                // Nothing is selected: tags the load showed before it failed go too.
+                self.metadata.clear();
                 self.error_message = Some(error);
             }
         }
@@ -198,7 +220,17 @@ impl DicronApp {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
+    use dicom_core::{DataElement, PrimitiveValue, VR};
+    use dicom_dictionary_std::{tags, uids};
+
     use super::*;
+    use crate::app::actions::loading_tests::{
+        HSV_MESSAGE, shown_detail, shown_patient_name, shown_reason, temporary_file,
+        write_single_pixel_dicom, write_undecodable_dicom, write_undrawable_dicom,
+    };
+    use crate::dicom::build_for_file;
 
     #[test]
     fn pending_image_load_keeps_the_ui_poll_nonblocking_and_cancels_stale_results() {
@@ -245,5 +277,222 @@ mod tests {
         app.receive_frame_load(&context);
         assert!(app.error_message.is_none());
         assert!(app.selected_dicom_path.is_none());
+    }
+
+    fn message_kind(message: &FrameLoadMessage) -> &'static str {
+        match message {
+            FrameLoadMessage::Tags(_) => "tags",
+            FrameLoadMessage::Progress(FrameLoadPhase::Decoding) => "decoding",
+            FrameLoadMessage::Progress(FrameLoadPhase::Rendering) => "rendering",
+            FrameLoadMessage::Progress(FrameLoadPhase::PreparingDisplay) => "preparing display",
+            FrameLoadMessage::Finished(Ok(_)) => "finished",
+            FrameLoadMessage::Finished(Err(_)) => "failed",
+        }
+    }
+
+    /// The image load reads the file's tags and sends them before it decodes
+    /// the pixels, and the panel shows them while the image is still on its
+    /// way; the finished image then shows beside the same tags.
+    #[test]
+    fn the_tags_show_before_the_pixels_are_decoded() {
+        let path = temporary_file("tags-first");
+        write_single_pixel_dicom(&path);
+        let mut object = dicom_object::open_file(&*path).unwrap();
+        object.put_element(DataElement::new(
+            tags::PATIENT_NAME,
+            VR::PN,
+            PrimitiveValue::from("Tags^First"),
+        ));
+        object.write_to_file(&*path).unwrap();
+        let context = egui::Context::default();
+        let mut app = DicronApp {
+            dicom_index: Some(build_for_file(&path).unwrap()),
+            ..Default::default()
+        };
+
+        app.load_preferred_slice(&context, None);
+        // Stand between the load and the app, to hand it one message at a time.
+        let (forward, forwarded) = mpsc::channel();
+        let load = app.frame_load.receiver.replace(forwarded).unwrap();
+        let first = load.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(message_kind(&first), "tags");
+        forward.send(first).unwrap();
+        app.receive_frame_load(&context);
+
+        assert!(app.frame_load.is_active());
+        assert_eq!(shown_patient_name(&app), Some("Tags^First"));
+        assert!(app.loaded_image.is_none());
+
+        let mut rest = Vec::new();
+        loop {
+            let message = load.recv_timeout(Duration::from_secs(5)).unwrap();
+            rest.push(message_kind(&message));
+            forward.send(message).unwrap();
+            if rest.last() == Some(&"finished") {
+                break;
+            }
+        }
+        app.receive_frame_load(&context);
+
+        assert_eq!(rest, ["rendering", "preparing display", "finished"]);
+        assert!(!app.frame_load.is_active());
+        assert!(app.loaded_image.is_some());
+        assert_eq!(shown_patient_name(&app), Some("Tags^First"));
+        assert_eq!(app.error_message, None);
+    }
+
+    /// A file opened whose pixels cannot be decoded is selected with its
+    /// tags, and the viewer says why it shows no image instead of an error.
+    #[test]
+    fn an_opened_file_that_cannot_be_decoded_shows_its_tags_and_why() {
+        let path = temporary_file("opened-jpeg-xl");
+        write_undecodable_dicom(&path, uids::JPEGXL_LOSSLESS, "Jpeg^Xl");
+        let context = egui::Context::default();
+        let mut app = DicronApp {
+            dicom_index: Some(build_for_file(&path).unwrap()),
+            ..Default::default()
+        };
+
+        app.load_preferred_slice(&context, None);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.frame_load.is_active() {
+            assert!(Instant::now() < deadline, "the load did not finish");
+            app.receive_frame_load(&context);
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        assert_eq!(app.error_message, None);
+        assert_eq!(app.selected_slice, Some(SliceSelection::new(0, 0, 0, 0)));
+        assert_eq!(app.selected_dicom_path.as_deref(), Some(path.as_path()));
+        assert_eq!(shown_patient_name(&app), Some("Jpeg^Xl"));
+        assert_eq!(
+            shown_reason(&app).as_deref(),
+            Some("JPEG XL images can't be displayed yet.")
+        );
+        assert!(app.loaded_image.is_none());
+    }
+
+    fn finish_load(app: &mut DicronApp, context: &egui::Context) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.frame_load.is_active() {
+            assert!(Instant::now() < deadline, "the load did not finish");
+            app.receive_frame_load(context);
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// An opened file that decodes but cannot be drawn keeps its selection
+    /// and the tags the load showed, and says why it has no image, without
+    /// an error.
+    #[test]
+    fn an_opened_file_that_cannot_be_drawn_keeps_its_tags_and_says_why() {
+        let path = temporary_file("opened-undrawable");
+        write_undrawable_dicom(&path, "Hsv^Patient");
+        let context = egui::Context::default();
+        let mut app = DicronApp {
+            dicom_index: Some(build_for_file(&path).unwrap()),
+            ..Default::default()
+        };
+
+        app.load_preferred_slice(&context, None);
+        finish_load(&mut app, &context);
+
+        assert_eq!(app.error_message, None);
+        assert_eq!(app.selected_slice, Some(SliceSelection::new(0, 0, 0, 0)));
+        assert_eq!(app.selected_dicom_path.as_deref(), Some(path.as_path()));
+        assert_eq!(shown_patient_name(&app), Some("Hsv^Patient"));
+        assert!(app.loaded_image.is_none());
+        assert_eq!(shown_reason(&app).as_deref(), Some(HSV_MESSAGE));
+        assert!(shown_detail(&app).unwrap().contains("HSV"));
+    }
+
+    /// A file opened while the viewer is collapsed is selected with its tags
+    /// at once: no image load starts and nothing is decoded. Reopened in
+    /// another encoding, it keeps its selection and the view it had.
+    #[test]
+    fn a_file_opened_while_the_viewer_is_collapsed_shows_only_its_tags() {
+        use crate::app::state::{OpenSource, ResizeSide, ViewportTransform};
+        use crate::dicom::TextEncoding;
+
+        let path = temporary_file("opened-collapsed");
+        write_single_pixel_dicom(&path);
+        let mut object = dicom_object::open_file(&*path).unwrap();
+        object.put_element(DataElement::new(
+            tags::PATIENT_NAME,
+            VR::PN,
+            PrimitiveValue::from("Collapsed^Open"),
+        ));
+        object.write_to_file(&*path).unwrap();
+        let context = egui::Context::default();
+        let mut app = DicronApp {
+            dicom_index: Some(build_for_file(&path).unwrap()),
+            open_source: Some(OpenSource::File(path.to_path_buf())),
+            ..Default::default()
+        };
+        app.panel_layout.viewer_covered_by = Some(ResizeSide::Right);
+
+        app.load_preferred_slice(&context, None);
+
+        assert!(!app.frame_load.is_active());
+        assert_eq!(app.selected_slice, Some(SliceSelection::new(0, 0, 0, 0)));
+        assert_eq!(shown_patient_name(&app), Some("Collapsed^Open"));
+        assert!(app.loaded_image.is_none());
+        assert!(app.decoded_cache.peek(&path, 0).is_none());
+        assert_eq!(app.error_message, None);
+
+        let viewport = ViewportTransform {
+            zoom: 2.0,
+            flip_horizontal: true,
+            ..Default::default()
+        };
+        app.viewport_transform = viewport;
+        app.reopen_with_encoding(&context, TextEncoding::Auto);
+
+        assert!(!app.frame_load.is_active());
+        assert_eq!(app.selected_dicom_path.as_deref(), Some(path.as_path()));
+        assert_eq!(shown_patient_name(&app), Some("Collapsed^Open"));
+        assert_eq!(app.viewport_transform, viewport);
+        assert!(app.loaded_image.is_none());
+        assert!(app.decoded_cache.peek(&path, 0).is_none());
+    }
+
+    /// A load that stops after it showed the file's tags, its worker gone,
+    /// reports the error and takes the tags away, as nothing is selected.
+    #[test]
+    fn a_load_that_stops_after_its_tags_takes_them_away() {
+        let path = temporary_file("stopped-after-tags");
+        write_single_pixel_dicom(&path);
+        let mut object = dicom_object::open_file(&*path).unwrap();
+        object.put_element(DataElement::new(
+            tags::PATIENT_NAME,
+            VR::PN,
+            PrimitiveValue::from("Stopped^Load"),
+        ));
+        object.write_to_file(&*path).unwrap();
+        let context = egui::Context::default();
+        let mut app = DicronApp {
+            dicom_index: Some(build_for_file(&path).unwrap()),
+            ..Default::default()
+        };
+
+        app.load_preferred_slice(&context, None);
+        let (forward, forwarded) = mpsc::channel();
+        let load = app.frame_load.receiver.replace(forwarded).unwrap();
+        forward
+            .send(load.recv_timeout(Duration::from_secs(5)).unwrap())
+            .unwrap();
+        app.receive_frame_load(&context);
+        assert_eq!(shown_patient_name(&app), Some("Stopped^Load"));
+        drop(forward);
+        app.receive_frame_load(&context);
+
+        assert_eq!(
+            app.error_message.as_deref(),
+            Some("Image load stopped unexpectedly.")
+        );
+        assert!(!app.frame_load.is_active());
+        assert_eq!(shown_patient_name(&app), None);
+        assert!(app.metadata.curated_items.is_empty());
+        assert_eq!(app.selected_dicom_path, None);
     }
 }
