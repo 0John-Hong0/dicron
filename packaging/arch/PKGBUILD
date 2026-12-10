@@ -30,6 +30,10 @@ depends=(
   "charls"
 )
 
+optdepends=(
+  "ffmpeg: play DICOM video"
+)
+
 makedepends=(
   "cargo"
   "cmake"

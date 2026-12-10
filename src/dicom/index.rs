@@ -26,8 +26,10 @@ pub(in crate::dicom) enum PixelDataExtent {
     Encapsulated { fragment_count: u32 },
     /// Pixel data the scan read as a stream and did not measure.
     Unmeasured,
-    /// A video stream, whose frames are not indexed one by one.
-    VideoStream,
+    /// A video stream. With ffmpeg to play it, it holds the frames it
+    /// declares, bounded as unmeasured pixel data is: the scan cannot count
+    /// a stream's frames. Without ffmpeg, it is one item.
+    VideoStream { playable: bool },
 }
 
 #[derive(Default)]
@@ -165,8 +167,10 @@ impl DicomIndexMetadata {
                 u32::try_from(frame_count).unwrap_or(u32::MAX)
             }
             PixelDataExtent::Encapsulated { fragment_count } => fragment_count,
-            PixelDataExtent::Unmeasured => MAX_UNMEASURED_FRAME_COUNT,
-            PixelDataExtent::VideoStream => 1,
+            PixelDataExtent::Unmeasured | PixelDataExtent::VideoStream { playable: true } => {
+                MAX_UNMEASURED_FRAME_COUNT
+            }
+            PixelDataExtent::VideoStream { playable: false } => 1,
         }
     }
 }

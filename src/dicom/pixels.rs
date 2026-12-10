@@ -27,6 +27,7 @@ use super::scan::{
     open_dicom_tags_with_encoding,
 };
 use super::text_encoding::TextEncoding;
+use super::video::{self, VideoStream};
 
 /// The most samples (Rows x Columns x SamplesPerPixel) a single frame of
 /// compressed monochrome pixel data may hold. Compressed headers declare their
@@ -45,7 +46,7 @@ const MAX_DECODED_FRAME_SAMPLES: u64 = 1 << 27;
 /// the decoded frame, the probe and the RGBA image together to about 1.8 GB.
 /// 512 MiB admits 8-bit RGB photographs up to about 13,377 x 13,377 pixels
 /// (179 MP), beyond any camera that writes DICOM.
-const MAX_DECODED_COLOUR_FRAME_BYTES: u64 = 512 << 20;
+pub(super) const MAX_DECODED_COLOUR_FRAME_BYTES: u64 = 512 << 20;
 
 pub(crate) struct DisplayPixels {
     pub(crate) width: usize,
@@ -215,7 +216,8 @@ pub(crate) struct DicomFile {
 /// shows it in the image's place. [`Self::detail`] gives the error behind it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum UndisplayableFrame {
-    /// Video, named by its codec: Dicron decodes no video.
+    /// Video, named by its codec, which needs ffmpeg, and ffmpeg was not
+    /// found.
     Video(&'static str),
     /// Pixel data that contradicts itself, its attributes or the file, with
     /// the error.
@@ -265,7 +267,8 @@ impl std::fmt::Display for UndisplayableFrame {
         match self {
             Self::Video(codec) => write!(
                 formatter,
-                "{codec} video can't be displayed. Dicron shows its tags only."
+                "{codec} video needs FFmpeg to play. Install FFmpeg to see it; \
+                 Dicron shows its tags meanwhile."
             ),
             Self::Damaged(_) | Self::Unreadable(_) => {
                 formatter.write_str("This image seems to be damaged, so it can't be displayed.")
@@ -386,9 +389,19 @@ pub(crate) fn read_dicom_tags_with_encoding(
 }
 
 impl DicomFile {
+    /// Ready this video file for ffmpeg to play: its stream is written to a
+    /// temporary file. A file that could not be read whole cannot be played.
+    pub(crate) fn open_video(self, ffmpeg: &Path) -> Result<VideoStream, UndisplayableFrame> {
+        if let Some(error) = self.read_error {
+            return Err(UndisplayableFrame::Unreadable(error));
+        }
+        VideoStream::open(self.object, ffmpeg)
+    }
+
     /// Decode a single frame, or say why it cannot be shown. This is the
     /// expensive step (decompress); callers cache the result and use
-    /// [`render_frame`] for window/level changes.
+    /// [`render_frame`] for window/level changes. A video file is played by
+    /// [`Self::open_video`] instead, when ffmpeg is installed.
     pub(crate) fn decode_frame(
         &self,
         frame_index: u32,
@@ -433,6 +446,9 @@ pub(crate) fn load_dicom_frame_with_encoding(
     })
 }
 
+/// A preview of the frame, at most `max_edge` pixels a side. A video shows
+/// its first frame, which one short ffmpeg run decodes, whatever the frame
+/// asked for.
 pub(crate) fn load_dicom_thumbnail(
     dicom_path: &Path,
     frame_index: u32,
@@ -440,6 +456,15 @@ pub(crate) fn load_dicom_thumbnail(
 ) -> Result<DisplayPixels> {
     let dicom_object = open_dicom_file(dicom_path)
         .with_context(|| format!("could not open DICOM file {}", dicom_path.display()))?;
+    if let Some(codec) = video_codec(dicom_object.meta().transfer_syntax()) {
+        let ffmpeg = video::ffmpeg().ok_or(UndisplayableFrame::Video(codec))?;
+        let frame = video::first_frame(dicom_object, ffmpeg)?;
+        let pixels = render_frame(&frame, None)?;
+        let rgba =
+            image::RgbaImage::from_raw(pixels.width as u32, pixels.height as u32, pixels.rgba)
+                .context("the video frame has no image")?;
+        return Ok(thumbnail_pixels(rgba, max_edge));
+    }
     let decoded = contain_decoder_panic(|| decode_pixel_frame(&dicom_object, frame_index))?;
     let overlay_bitmaps = read_overlay_bitmaps(
         &dicom_object,
@@ -455,6 +480,12 @@ pub(crate) fn load_dicom_thumbnail(
         })?;
         render_decoded_frame(&decoded, None, implicit_window, &overlay_bitmaps)
     })?;
+
+    Ok(thumbnail_pixels(rgba, max_edge))
+}
+
+/// `rgba`, shrunk to at most `max_edge` pixels a side.
+fn thumbnail_pixels(rgba: image::RgbaImage, max_edge: u32) -> DisplayPixels {
     let (width, height) = thumbnail_dimensions(rgba.width(), rgba.height(), max_edge.max(1));
     let rgba = if (width, height) == (rgba.width(), rgba.height()) {
         rgba
@@ -462,11 +493,11 @@ pub(crate) fn load_dicom_thumbnail(
         image::imageops::resize(&rgba, width, height, image::imageops::FilterType::Triangle)
     };
 
-    Ok(DisplayPixels {
+    DisplayPixels {
         width: rgba.width() as usize,
         height: rgba.height() as usize,
         rgba: rgba.into_raw(),
-    })
+    }
 }
 
 /// Run code that calls into the pixel decoders, turning a panic inside them
@@ -1414,6 +1445,29 @@ fn decode_frame(dicom_object: &DefaultDicomObject, frame_index: u32) -> Result<D
     })
 }
 
+/// A video frame decoded to `rgb`, 8-bit RGB pixels at the size `header`
+/// declares, made a colour frame of the video's `frame_count`, shown and
+/// windowed as any other.
+pub(super) fn decode_rgb_frame(
+    header: &DefaultDicomObject,
+    rgb: Vec<u8>,
+    frame_count: u32,
+) -> Result<DecodedFrame> {
+    let mut native = rgb_decoding_copy(header, 0, VR::OB, PrimitiveValue::from(rgb))?;
+    for (tag, value) in [
+        (tags::SAMPLES_PER_PIXEL, 3_u16),
+        (tags::BITS_ALLOCATED, 8),
+        (tags::BITS_STORED, 8),
+        (tags::HIGH_BIT, 7),
+        (tags::PIXEL_REPRESENTATION, 0),
+    ] {
+        native.put_element(DataElement::new(tag, VR::US, PrimitiveValue::from(value)));
+    }
+    let mut frame = decode_frame(&native, 0)?;
+    frame.frame_count = frame_count;
+    Ok(frame)
+}
+
 pub(crate) fn decode_pixel_frame(
     object: &DefaultDicomObject,
     frame: u32,
@@ -2031,7 +2085,7 @@ fn finite_or(value: f64, fallback: f64) -> f64 {
     if value.is_finite() { value } else { fallback }
 }
 
-fn first_parsed<T>(dicom_object: &DefaultDicomObject, keyword: &str) -> Option<T>
+pub(super) fn first_parsed<T>(dicom_object: &DefaultDicomObject, keyword: &str) -> Option<T>
 where
     T: FromStr,
 {
@@ -5753,7 +5807,8 @@ mod tests {
         );
         assert_eq!(
             decoded.err().unwrap().to_string(),
-            "H.264 video can't be displayed. Dicron shows its tags only."
+            "H.264 video needs FFmpeg to play. Install FFmpeg to see it; \
+             Dicron shows its tags meanwhile."
         );
     }
 

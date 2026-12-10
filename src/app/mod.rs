@@ -9,6 +9,7 @@ mod series_thumbnail_cache;
 mod state;
 mod three_d_state;
 mod ui;
+mod video_playback;
 mod volume_job;
 
 pub(crate) use state::DicronApp;
@@ -19,6 +20,7 @@ impl DicronApp {
         context: &eframe::egui::Context,
         startup_paths: Vec<std::path::PathBuf>,
     ) -> Self {
+        crate::dicom::start_ffmpeg_probe();
         let app = Self {
             startup_paths,
             ..Self::default()
@@ -49,6 +51,11 @@ impl eframe::App for DicronApp {
 
     fn clear_color(&self, visuals: &eframe::egui::Visuals) -> [f32; 4] {
         visuals.panel_fill.to_normalized_gamma_f32()
+    }
+
+    fn on_exit(&mut self) {
+        self.video.stop();
+        crate::dicom::shut_down_video();
     }
 }
 

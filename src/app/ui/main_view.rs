@@ -21,6 +21,7 @@ pub(super) fn show(app: &mut DicronApp, ui: &mut egui::Ui, frame: &mut eframe::F
     app.receive_volume_job_messages(ui.ctx());
     app.receive_frame_load(ui.ctx());
     app.advance_export(ui.ctx());
+    app.receive_video_frames(ui.ctx());
     app.handle_dropped_paths(ui.ctx());
     app.handle_keyboard_shortcuts(ui.ctx());
     app.handle_autoplay(ui.ctx());
@@ -69,7 +70,11 @@ pub(super) fn show(app: &mut DicronApp, ui: &mut egui::Ui, frame: &mut eframe::F
                 }
             }
 
-            let _ = status::show_loading_status(ui, app.scan.progress(), app.frame_load.progress());
+            let image_phase = app
+                .frame_load
+                .progress()
+                .or_else(|| app.video_loading_phase());
+            let _ = status::show_loading_status(ui, app.scan.progress(), image_phase);
             // In 3D, 2D and Escape already leave a preparation behind.
             if status::show_volume_build_status(ui, app.three_d.job.progress(), !in_three_d) {
                 app.cancel_volume_build();

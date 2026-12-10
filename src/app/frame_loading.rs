@@ -367,7 +367,10 @@ mod tests {
         assert_eq!(shown_patient_name(&app), Some("Hevc^Video"));
         assert_eq!(
             shown_reason(&app).as_deref(),
-            Some("HEVC video can't be displayed. Dicron shows its tags only.")
+            Some(
+                "HEVC video needs FFmpeg to play. Install FFmpeg to see it; \
+                 Dicron shows its tags meanwhile."
+            )
         );
         assert!(app.loaded_image.is_none());
     }

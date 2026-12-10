@@ -1252,7 +1252,7 @@ mod tests {
         };
         assert!(app.load_slice_by_indices(&context, 0, 0, 0, 0));
 
-        for viewer_width in [600.0, 240.0] {
+        for viewer_width in [900.0, 240.0] {
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,

@@ -33,6 +33,7 @@ use super::text_encoding::{
     AutoEncodingEvidence, MAX_DETECTION_TEXT_VALUE_BYTES, TextEncoding,
     declared_extension_character_set,
 };
+use super::video::ffmpeg;
 
 const EXPLICIT_VR_BIG_ENDIAN_UID: &str = "1.2.840.10008.1.2.2";
 const MAX_SCAN_WORKERS: usize = 8;
@@ -1092,18 +1093,26 @@ fn scan_dicom_file(file_path: &Path, text_encoding: TextEncoding) -> Result<Scan
             scan_seekable_dataset(reader, transfer_syntax, assumed_charset)?
         }
     };
-    // A video's frames cannot be decoded one by one, so it is one item
-    // however many frames or fragments it declares.
+    // A video lists its frames when ffmpeg can play it, and is one item
+    // otherwise, however many frames or fragments it declares.
     let pixel_data = if video_codec(&transfer_syntax_uid).is_some() {
+        let playable = ffmpeg().is_some();
         scanned_metadata
             .pixel_data
-            .map(|_| PixelDataExtent::VideoStream)
+            .map(|_| PixelDataExtent::VideoStream { playable })
     } else {
         scanned_metadata.pixel_data
     };
     let index_entry =
         DicomIndexEntry::from_metadata(file_path, scanned_metadata.metadata, pixel_data);
     Ok(ScannedDicomFile { index_entry })
+}
+
+/// Whether the file at `file_path` holds video, by the transfer syntax its
+/// header declares. Its data set is not read.
+pub(crate) fn is_video_file(file_path: &Path) -> bool {
+    open_dataset_source(file_path)
+        .is_ok_and(|source| video_codec(&source.transfer_syntax_uid).is_some())
 }
 
 fn open_dataset_source(file_path: &Path) -> Result<DatasetSource> {
@@ -2553,9 +2562,9 @@ mod tests {
         assert_eq!(slice_count, 2);
     }
 
-    /// A video is one item, however many frames it declares and however
-    /// many fragments its stream is split into: Dicron cannot decode its
-    /// frames one by one. Other compressed pixel data keeps an item per
+    /// Without ffmpeg, a video is one item, however many frames it declares
+    /// and however many fragments its stream is split into: Dicron cannot
+    /// decode its frames. Other compressed pixel data keeps an item per
     /// fragment.
     #[test]
     fn video_files_are_one_item() {
@@ -2591,6 +2600,57 @@ mod tests {
         for (transfer_syntax, frame_indices) in video_items {
             assert_eq!(frame_indices, [0], "{transfer_syntax}");
         }
+    }
+
+    /// With ffmpeg to play it, a video lists every frame it declares, however
+    /// few fragments hold its stream, up to the bound on frames the scan
+    /// cannot count. The scan does not run ffmpeg.
+    #[test]
+    fn video_files_list_their_frames_when_ffmpeg_can_play_them() {
+        let path = temporary_file_path("video-frames");
+        write_encapsulated_frames(&path, "90", vec![vec![0x47; 188]; 2]);
+        let mut object = dicom_object::open_file(&path).unwrap();
+        object.update_meta(|meta| meta.transfer_syntax = uids::HEVCMP51.to_owned());
+        object.write_to_file(&path).unwrap();
+
+        crate::dicom::use_ffmpeg_in_this_thread(Some(Path::new("/nowhere/ffmpeg")));
+        let frame_indices: Vec<_> = build_for_file(&path).unwrap().patients[0].studies[0]
+            .series_groups[0]
+            .slices
+            .iter()
+            .map(|slice| slice.frame_index)
+            .collect();
+        object.put_element(DataElement::new(
+            tags::NUMBER_OF_FRAMES,
+            VR::IS,
+            PrimitiveValue::from("20000"),
+        ));
+        object.write_to_file(&path).unwrap();
+        let bounded = indexed_slice_count(&path);
+        crate::dicom::use_ffmpeg_in_this_thread(None);
+        let without_ffmpeg = indexed_slice_count(&path);
+
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(frame_indices, (0..90).collect::<Vec<_>>());
+        assert_eq!(bounded, 10_000);
+        assert_eq!(without_ffmpeg, 1);
+    }
+
+    /// A file is a video by the transfer syntax its header declares.
+    #[test]
+    fn a_video_file_is_told_by_its_transfer_syntax() {
+        let path = temporary_file_path("is-video");
+        write_encapsulated_frames(&path, "2", vec![vec![0x47; 188]; 2]);
+        let jpeg = super::is_video_file(&path);
+        let mut object = dicom_object::open_file(&path).unwrap();
+        object.update_meta(|meta| meta.transfer_syntax = uids::MPEG4HP41.to_owned());
+        object.write_to_file(&path).unwrap();
+        let h264 = super::is_video_file(&path);
+
+        std::fs::remove_file(&path).unwrap();
+        assert!(!jpeg);
+        assert!(h264);
+        assert!(!super::is_video_file(&path), "a missing file is no video");
     }
 
     /// The full open used to set aside four times the declared Basic Offset

@@ -20,6 +20,7 @@ use crate::app::three_d_state::{
     GpuBudget, GpuVolume, MprQuality, MprState, TransferPreset, VolumeRenderState,
 };
 use crate::app::ui::{GPU_UNAVAILABLE_MESSAGE, THREE_D_UNSUPPORTED_MESSAGE, ViewerImage};
+use crate::app::video_playback::VideoFrameRequest;
 use crate::app::volume_job::{
     PreparedVolume, VolumeJobKind, VolumeJobOutput, VolumeJobRequest, series_fingerprint,
     spatially_ordered_slices,
@@ -268,6 +269,21 @@ impl DicronApp {
             {
                 self.viewport_transform = state.viewport_transform;
             }
+            return;
+        }
+        if let Some(ffmpeg) = self.ffmpeg_to_play(&slice.path) {
+            self.frame_load.clear();
+            self.video.request(
+                context,
+                slice.path,
+                ffmpeg,
+                self.text_encoding,
+                VideoFrameRequest {
+                    frame_index: slice.frame_index,
+                    selection: Some(selection),
+                    reopen_view_state,
+                },
+            );
             return;
         }
         self.start_frame_load(context, slice, selection, reopen_view_state);
@@ -1044,39 +1060,64 @@ impl DicronApp {
         }
 
         let saved_window_level = self.window_level_for_selection(target_selection);
-        let (view, metadata) = if let Some(entry) = self.decoded_cache.get(&dicom_path, frame_index)
-        {
-            (
-                frame_view(context, entry, saved_window_level),
-                entry.metadata.clone(),
-            )
-        } else {
-            // The tags, then the pixels, from one read of the file.
-            match read_dicom_file_with_encoding(&dicom_path, self.text_encoding) {
-                Ok(file) => {
-                    let entry = DecodedCacheEntry {
-                        path: dicom_path.clone(),
-                        frame_index,
-                        frame: file.decode_frame(frame_index),
-                        metadata: file.metadata,
-                    };
-                    let shown = (
-                        frame_view(context, &entry, saved_window_level),
-                        entry.metadata.clone(),
-                    );
-                    self.decoded_cache.insert(entry);
-                    shown
-                }
-                Err(error) => {
-                    self.error_message = Some(format!("Failed to open DICOM: {error:#}"));
-                    return false;
-                }
+        if let Some(entry) = self.decoded_cache.get(&dicom_path, frame_index) {
+            let view = frame_view(context, entry, saved_window_level);
+            self.metadata.replace(entry.metadata.clone());
+            self.display_frame(dicom_path.clone(), frame_index, target_selection, view);
+            self.video.follow(&dicom_path, frame_index);
+            return true;
+        }
+        // A video frame is decoded in the background; the frame on screen
+        // stays until it is ready.
+        if let Some(ffmpeg) = self.ffmpeg_to_play(&dicom_path) {
+            self.video.request(
+                context,
+                dicom_path,
+                ffmpeg,
+                self.text_encoding,
+                VideoFrameRequest {
+                    frame_index,
+                    selection: target_selection,
+                    reopen_view_state: None,
+                },
+            );
+            return true;
+        }
+        // The tags, then the pixels, from one read of the file.
+        match read_dicom_file_with_encoding(&dicom_path, self.text_encoding) {
+            Ok(file) => {
+                let entry = DecodedCacheEntry {
+                    path: dicom_path,
+                    frame_index,
+                    frame: file.decode_frame(frame_index),
+                    metadata: file.metadata,
+                };
+                self.show_read_frame(context, entry, target_selection);
+                true
             }
-        };
+            Err(error) => {
+                self.error_message = Some(format!("Failed to open DICOM: {error:#}"));
+                false
+            }
+        }
+    }
 
-        self.metadata.replace(metadata);
-        self.display_frame(dicom_path, frame_index, target_selection, view);
-        true
+    /// Show a frame just read, with its tags, and keep it for the next visit.
+    pub(in crate::app) fn show_read_frame(
+        &mut self,
+        context: &egui::Context,
+        entry: DecodedCacheEntry,
+        target_selection: Option<SliceSelection>,
+    ) {
+        let view = frame_view(
+            context,
+            &entry,
+            self.window_level_for_selection(target_selection),
+        );
+        self.metadata.replace(entry.metadata.clone());
+        let (path, frame_index) = (entry.path.clone(), entry.frame_index);
+        self.decoded_cache.insert(entry);
+        self.display_frame(path, frame_index, target_selection, view);
     }
 
     /// Make the frame the selection and show it: its image, or why it has
@@ -1088,6 +1129,10 @@ impl DicronApp {
         target_selection: Option<SliceSelection>,
         view: FrameView,
     ) {
+        // Another file's frame on screen ends the video's ffmpeg.
+        if !self.video.plays(&dicom_path) {
+            self.video.stop();
+        }
         let should_fit_viewport = target_selection.is_some_and(|target| {
             self.selected_slice
                 .is_none_or(|current| current.series_key() != target.series_key())
@@ -1882,6 +1927,7 @@ impl DicronApp {
 impl DicronApp {
     pub(in crate::app) fn clear_loaded_dicom_state(&mut self) {
         self.frame_load.clear();
+        self.video.stop();
         self.selected_dicom_path = None;
         self.loaded_image = None;
         self.undisplayable_frame = None;
@@ -1910,6 +1956,7 @@ impl DicronApp {
     pub(in crate::app) fn stop_viewer_work(&mut self) {
         self.stop_autoplay();
         self.leave_three_d();
+        self.video.stop();
     }
 
     /// The viewer has been restored: a frame selected while it was collapsed,
@@ -2253,8 +2300,8 @@ pub(in crate::app) mod loading_tests {
             .map(|item| item.value.as_str())
     }
 
-    pub(in crate::app) const H264_MESSAGE: &str =
-        "H.264 video can't be displayed. Dicron shows its tags only.";
+    pub(in crate::app) const H264_MESSAGE: &str = "H.264 video needs FFmpeg to play. \
+        Install FFmpeg to see it; Dicron shows its tags meanwhile.";
 
     pub(in crate::app) const DAMAGED_MESSAGE: &str =
         "This image seems to be damaged, so it can't be displayed.";
@@ -4055,7 +4102,10 @@ mod three_d_tests {
         select_series(&mut app, &context, 1);
         assert_eq!(
             shown_reason(&app).as_deref(),
-            Some("HEVC video can't be displayed. Dicron shows its tags only.")
+            Some(
+                "HEVC video needs FFmpeg to play. Install FFmpeg to see it; \
+                 Dicron shows its tags meanwhile."
+            )
         );
         app.ensure_volume_for_selection(&context);
 
