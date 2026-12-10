@@ -12,8 +12,8 @@ use dicom_encoding::adapters::{DecodeError, PixelDataObject};
 use dicom_encoding::transfer_syntax::{Codec, TransferSyntaxIndex};
 use dicom_object::DefaultDicomObject;
 use dicom_pixeldata::{
-    ConvertOptions, DecodedPixelData, PhotometricInterpretation, PixelDecoder, PixelRepresentation,
-    VoiLutOption, WindowLevel, WindowLevelTransform,
+    ConvertOptions, DecodedPixelData, Lut, PhotometricInterpretation, PixelDecoder,
+    PixelRepresentation, VoiLutFunction, VoiLutOption, WindowLevel, WindowLevelTransform,
 };
 use dicom_transfer_syntax_registry::TransferSyntaxRegistry;
 
@@ -93,6 +93,11 @@ pub(crate) struct DecodedFrame {
     /// and to seed a default window when neither the file nor the frame's
     /// drawing provides one.
     pub(crate) value_range: (f64, f64),
+    /// Lowest and highest value the frame holds: its rescaled values for
+    /// grayscale, its shown 8-bit channel values for colour. The Full Dynamic
+    /// window spans it and window/level dragging scales with its span. `None`
+    /// when the values could not be read or none is finite.
+    pub(crate) measured_range: Option<(f64, f64)>,
     window_level_available: bool,
 }
 
@@ -116,18 +121,7 @@ impl DecodedFrame {
             return None;
         }
 
-        let range = match &self.pixel_probe {
-            Some(PixelProbeData::Monochrome { values, .. }) => finite_value_range(values),
-            Some(PixelProbeData::Rgb { values, .. }) => values
-                .iter()
-                .fold(None, |range, &value| {
-                    let (minimum, maximum) = range.unwrap_or((value, value));
-                    Some((minimum.min(value), maximum.max(value)))
-                })
-                .map(|(minimum, maximum)| (f64::from(minimum), f64::from(maximum))),
-            None => None,
-        };
-        range.map(spanning_window)
+        self.measured_range.map(spanning_window)
     }
 
     /// Whether the frame is grayscale, which the 3D workspace needs: it
@@ -1244,6 +1238,17 @@ fn decode_frame(dicom_object: &DefaultDicomObject, frame_index: u32) -> Result<D
     } else {
         compute_value_range(&decoded)?
     };
+    let measured_range = match &pixel_probe {
+        Some(PixelProbeData::Monochrome { values, .. }) => finite_value_range(values),
+        Some(PixelProbeData::Rgb { values, .. }) => values
+            .iter()
+            .fold(None, |range, &value| {
+                let (minimum, maximum) = range.unwrap_or((value, value));
+                Some((minimum.min(value), maximum.max(value)))
+            })
+            .map(|(minimum, maximum)| (f64::from(minimum), f64::from(maximum))),
+        None => None,
+    };
 
     Ok(DecodedFrame {
         decoded,
@@ -1253,6 +1258,7 @@ fn decode_frame(dicom_object: &DefaultDicomObject, frame_index: u32) -> Result<D
         default_window,
         implicit_window,
         value_range,
+        measured_range,
         window_level_available,
     })
 }
@@ -1596,6 +1602,10 @@ fn render_decoded_frame(
             decoded.rows(),
             image::Rgba([0, 0, 0, 255]),
         )
+    } else if let VoiLutOption::Custom(window) = &voi_lut
+        && let Some(rgba) = grayscale_through_table(decoded, *window)
+    {
+        rgba
     } else {
         let convert_options = ConvertOptions::new().with_voi_lut(voi_lut).force_8bit();
         decoded
@@ -1613,6 +1623,109 @@ fn render_decoded_frame(
     paint_overlay_bitmaps(overlay_bitmaps, &mut rgba);
 
     Ok(rgba)
+}
+
+/// The fewest pixels worth handing to a thread of their own when a frame is
+/// drawn through its table: a 512 x 512 CT slice takes one thread.
+const PIXELS_PER_THREAD: usize = 1 << 18;
+
+/// Draws a frame of one sample a pixel with a requested window exactly as the
+/// decoder draws it, through a table of the shown gray of every stored value.
+///
+/// The decoder maps the samples through a table too, but it copies them
+/// first, then fills a gray image, inverts it for MONOCHROME1 and expands it
+/// to RGBA, a full pass each, which is too slow for a window drag on a large
+/// image. Here its table is built with the decoder's own modality and VOI
+/// functions from the frame's own attributes, followed by the two steps the
+/// decoder applies after it (keeping the high byte of a 16-bit result, and
+/// inverting MONOCHROME1), and the RGBA image is filled from it in one pass,
+/// split across threads for a large frame.
+///
+/// `None` for frames the decoder draws in another way, and for those whose
+/// attributes it refuses, which it then draws or refuses as before.
+fn grayscale_through_table(
+    decoded: &DecodedPixelData<'_>,
+    window: WindowLevel,
+) -> Option<image::RgbaImage> {
+    if decoded.samples_per_pixel() != 1 {
+        return None;
+    }
+    let samples = decoded.frame_data(0).ok()?;
+    let rescale = *decoded.rescale().ok()?.first()?;
+    // A requested window replaces these, but the decoder still reads them and
+    // refuses a frame whose values do not match its frame count.
+    decoded.window().ok()?;
+    decoded.voi_lut_sequence().ok()?;
+    let function = match decoded.voi_lut_function().ok()? {
+        Some(functions) => *functions.first()?,
+        None => VoiLutFunction::Linear,
+    };
+    let voi = WindowLevelTransform::new(function, window);
+    let signed = decoded.pixel_representation() == PixelRepresentation::Signed;
+
+    // As in the decoder's table, a sample's bits above the table's size are
+    // ignored: Bits Stored for 16-bit samples, none for 8-bit ones.
+    let mut shown: Vec<u8> = match decoded.bits_allocated() {
+        8 => {
+            let table = Lut::<u8>::new_rescale_and_window(8, signed, rescale, voi).ok()?;
+            (0..=u8::MAX).map(|sample| table.get(sample)).collect()
+        }
+        16 if (1..=16).contains(&decoded.bits_stored()) => {
+            let table =
+                Lut::<u16>::new_rescale_and_window(decoded.bits_stored(), signed, rescale, voi)
+                    .ok()?;
+            (0..1_u32 << decoded.bits_stored())
+                .map(|sample| (table.get(sample) >> 8) as u8)
+                .collect()
+        }
+        _ => return None,
+    };
+    if *decoded.photometric_interpretation() == PhotometricInterpretation::Monochrome1 {
+        for gray in &mut shown {
+            *gray = u8::MAX - *gray;
+        }
+    }
+    let shown: Vec<[u8; 4]> = shown
+        .into_iter()
+        .map(|gray| [gray, gray, gray, u8::MAX])
+        .collect();
+    let mask = shown.len() - 1;
+
+    let mut rgba = image::RgbaImage::new(decoded.columns(), decoded.rows());
+    let bytes_per_sample = usize::from(decoded.bits_allocated() / 8);
+    let pixel_count = samples.len() / bytes_per_sample;
+    let threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZero::get)
+        .min(pixel_count / PIXELS_PER_THREAD)
+        .max(1);
+    let pixels_per_thread = pixel_count.div_ceil(threads).max(1);
+    let fill = |samples: &[u8], rgba: &mut [u8]| {
+        let pixels = rgba.chunks_exact_mut(4);
+        if bytes_per_sample == 1 {
+            for (pixel, &sample) in pixels.zip(samples) {
+                pixel.copy_from_slice(&shown[usize::from(sample) & mask]);
+            }
+        } else {
+            for (pixel, sample) in pixels.zip(samples.chunks_exact(2)) {
+                let sample = u16::from_ne_bytes([sample[0], sample[1]]);
+                pixel.copy_from_slice(&shown[usize::from(sample) & mask]);
+            }
+        }
+    };
+    std::thread::scope(|scope| {
+        let mut parts = samples
+            .chunks(pixels_per_thread * bytes_per_sample)
+            .zip(rgba.chunks_mut(pixels_per_thread * 4));
+        let own_part = parts.next();
+        for (samples, rgba) in parts {
+            scope.spawn(move || fill(samples, rgba));
+        }
+        if let Some((samples, rgba)) = own_part {
+            fill(samples, rgba);
+        }
+    });
+
+    Some(rgba)
 }
 
 /// Whether the decoder draws the frame as colour: three samples a pixel, RGB
@@ -1778,9 +1891,15 @@ where
 }
 
 #[cfg(test)]
-/// A decoded 16-bit MONOCHROME2 frame of `rows` x `columns` zero samples.
-pub(crate) fn monochrome_test_frame(rows: u16, columns: u16) -> DecodedFrame {
+/// A decoded 16-bit MONOCHROME2 frame of `rows` x `columns` pixels without a
+/// window, holding `samples` first and zeros after them.
+pub(crate) fn monochrome_test_frame(rows: u16, columns: u16, samples: &[u16]) -> DecodedFrame {
     use dicom_object::{FileDicomObject, FileMetaTableBuilder};
+
+    let pixel_count = usize::from(rows) * usize::from(columns);
+    assert!(samples.len() <= pixel_count, "more samples than pixels");
+    let mut pixels = samples.to_vec();
+    pixels.resize(pixel_count, 0);
 
     let meta = FileMetaTableBuilder::new()
         .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
@@ -1808,7 +1927,7 @@ pub(crate) fn monochrome_test_frame(rows: u16, columns: u16) -> DecodedFrame {
     object.put_element(DataElement::new(
         tags::PIXEL_DATA,
         VR::OW,
-        PrimitiveValue::U16(vec![0; usize::from(rows) * usize::from(columns)].into()),
+        PrimitiveValue::U16(pixels.into()),
     ));
 
     decode_frame(&object, 0).unwrap()
@@ -1911,11 +2030,11 @@ mod tests {
     use dicom_transfer_syntax_registry::{TransferSyntaxIndex, TransferSyntaxRegistry};
 
     use super::{
-        DicomFile, DicomMetadata, DicomWindow, PixelProbeValue, UndisplayableFrame, decode_frame,
-        finite_value_range, jpeg_frame_size, jpeg_restart_interval, load_dicom_frame,
-        load_dicom_thumbnail, monochrome_test_frame, read_dicom_file_with_encoding,
-        read_dicom_tags_with_encoding, render_frame, thumbnail_dimensions, video_codec,
-        write_rle_test_slice,
+        ConvertOptions, DicomFile, DicomMetadata, DicomWindow, PixelProbeValue, UndisplayableFrame,
+        VoiLutOption, decode_frame, finite_value_range, jpeg_frame_size, jpeg_restart_interval,
+        load_dicom_frame, load_dicom_thumbnail, monochrome_test_frame, paint_overlay_bitmaps,
+        read_dicom_file_with_encoding, read_dicom_tags_with_encoding, render_frame,
+        thumbnail_dimensions, video_codec, write_rle_test_slice,
     };
     use crate::dicom::TextEncoding;
 
@@ -2184,7 +2303,7 @@ mod tests {
 
         // 2 bytes per 16-bit sample plus 8 per probe value.
         assert_eq!(
-            monochrome_test_frame(100, 100).resident_bytes(),
+            monochrome_test_frame(100, 100, &[]).resident_bytes(),
             100 * 100 * 10
         );
     }
@@ -5429,5 +5548,282 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The measured range is the lowest and highest rescaled value the frame
+    /// holds, here 2 x -1024 + 10 and 2 x 3071 + 10, not the range its 16
+    /// stored bits allow.
+    #[test]
+    fn measured_range_spans_the_frames_rescaled_values() {
+        let mut object = sixteen_bit_image(
+            "MONOCHROME2",
+            16,
+            1,
+            [-1_024_i16, 0, 1_000, 3_071].map(|sample| sample as u16),
+        );
+        object.put_element(DataElement::new(tags::RESCALE_SLOPE, VR::DS, "2"));
+        object.put_element(DataElement::new(tags::RESCALE_INTERCEPT, VR::DS, "10"));
+        let frame = decode_frame(&object, 0).unwrap();
+
+        assert_eq!(frame.measured_range, Some((-2_038.0, 6_152.0)));
+        assert_eq!(frame.value_range, (-65_526.0, 65_544.0));
+    }
+
+    /// The frame as the decoder draws it with `voi_lut`, the way the viewer
+    /// drew every grayscale frame before it drew them through a table, with
+    /// the frame's overlays on top.
+    fn decoder_drawing(frame: &super::DecodedFrame, voi_lut: VoiLutOption) -> Vec<u8> {
+        let options = ConvertOptions::new().with_voi_lut(voi_lut).force_8bit();
+        let mut rgba = frame
+            .decoded
+            .to_dynamic_image_with_options(0, &options)
+            .unwrap()
+            .into_rgba8();
+        paint_overlay_bitmaps(&frame.overlay_bitmaps, &mut rgba);
+        rgba.into_raw()
+    }
+
+    /// The first pixel at which two RGBA images differ, if any.
+    fn first_difference(drawn: &[u8], expected: &[u8]) -> Option<usize> {
+        assert_eq!(drawn.len(), expected.len());
+        drawn
+            .chunks_exact(4)
+            .zip(expected.chunks_exact(4))
+            .position(|(drawn, expected)| drawn != expected)
+    }
+
+    /// One sample a pixel holding each of `samples` in turn, 256 a row, with
+    /// the bits above Bits Stored kept as they are.
+    fn grayscale_image(
+        bits_allocated: u16,
+        bits_stored: u16,
+        pixel_representation: u16,
+        photometric_interpretation: &str,
+        samples: &[u16],
+    ) -> DefaultDicomObject {
+        let mut object = sixteen_bit_image(
+            photometric_interpretation,
+            bits_stored,
+            pixel_representation,
+            [0; 4],
+        );
+        for (tag, value) in [
+            (tags::ROWS, samples.len().div_ceil(256) as u16),
+            (tags::COLUMNS, samples.len().min(256) as u16),
+            (tags::BITS_ALLOCATED, bits_allocated),
+        ] {
+            object.put_element(DataElement::new(tag, VR::US, PrimitiveValue::from(value)));
+        }
+        let pixel_data = if bits_allocated == 8 {
+            DataElement::new(
+                tags::PIXEL_DATA,
+                VR::OB,
+                PrimitiveValue::from(
+                    samples
+                        .iter()
+                        .map(|&sample| sample as u8)
+                        .collect::<Vec<_>>(),
+                ),
+            )
+        } else {
+            DataElement::new(
+                tags::PIXEL_DATA,
+                VR::OW,
+                PrimitiveValue::U16(samples.to_vec().into()),
+            )
+        };
+        object.put_element(pixel_data);
+        object
+    }
+
+    /// Every stored value of a grayscale frame is drawn through the frame's
+    /// table exactly as the decoder draws it with the same window: 8 to 16
+    /// bits stored, signed or not, rescaled, MONOCHROME1, each VOI LUT
+    /// function, and a file window and VOI LUT that the window replaces. One
+    /// 8-bit frame stores 6 bits, which the decoder ignores for 8-bit samples.
+    #[test]
+    fn grayscale_frames_draw_through_their_table_as_the_decoder_draws_them() {
+        use dicom_core::value::DataSetSequence;
+        use dicom_object::InMemDicomObject;
+
+        use super::{WindowLevel, grayscale_through_table};
+
+        let windows = [
+            (127.5, 255.0),
+            (40.0, 400.0),
+            (2048.0, 4096.0),
+            (-1000.0, 30000.0),
+            (30000.0, 60000.0),
+            (0.25, 1.0),
+        ];
+        // Bits allocated and stored, pixel representation, photometric
+        // interpretation, rescale slope and intercept, VOI LUT function, and
+        // whether the file has its own window and VOI LUT.
+        let cases = [
+            (8, 8, 0, "MONOCHROME2", None, None, false),
+            (8, 6, 1, "MONOCHROME1", Some(("2", "-10")), None, false),
+            (16, 8, 0, "MONOCHROME2", None, None, false),
+            (16, 10, 1, "MONOCHROME2", None, Some("LINEAR_EXACT"), false),
+            (16, 12, 0, "MONOCHROME2", Some(("1", "-1024")), None, true),
+            (16, 12, 1, "MONOCHROME1", None, Some("SIGMOID"), false),
+            (16, 14, 0, "MONOCHROME1", None, None, true),
+            (16, 15, 0, "MONOCHROME1", Some(("0.5", "3.25")), None, false),
+            (
+                16,
+                16,
+                1,
+                "MONOCHROME2",
+                Some(("-0.5", "100.25")),
+                Some("SIGMOID"),
+                false,
+            ),
+            (
+                16,
+                16,
+                0,
+                "MONOCHROME2",
+                Some(("0.25", "0")),
+                Some("LINEAR_EXACT"),
+                false,
+            ),
+        ];
+
+        for case in cases {
+            let (bits_allocated, bits_stored, representation, photometric, rescale, function, voi) =
+                case;
+            let samples: Vec<u16> = if bits_allocated == 8 {
+                (0..=255).collect()
+            } else {
+                (0..=u16::MAX).collect()
+            };
+            let mut object = grayscale_image(
+                bits_allocated,
+                bits_stored,
+                representation,
+                photometric,
+                &samples,
+            );
+            if let Some((slope, intercept)) = rescale {
+                object.put_element(DataElement::new(tags::RESCALE_SLOPE, VR::DS, slope));
+                object.put_element(DataElement::new(tags::RESCALE_INTERCEPT, VR::DS, intercept));
+            }
+            if let Some(function) = function {
+                object.put_element(DataElement::new(tags::VOILUT_FUNCTION, VR::CS, function));
+            }
+            if voi {
+                object.put_element(DataElement::new(tags::WINDOW_CENTER, VR::DS, "100\\200"));
+                object.put_element(DataElement::new(tags::WINDOW_WIDTH, VR::DS, "50\\500"));
+                let lut_item = InMemDicomObject::from_element_iter([
+                    DataElement::new(
+                        tags::LUT_DESCRIPTOR,
+                        VR::US,
+                        PrimitiveValue::U16(vec![4_u16, 0, 8].into()),
+                    ),
+                    DataElement::new(
+                        tags::LUT_DATA,
+                        VR::OW,
+                        PrimitiveValue::U16(vec![0_u16, 255, 0, 255].into()),
+                    ),
+                ]);
+                object.put_element(DataElement::new(
+                    tags::VOILUT_SEQUENCE,
+                    VR::SQ,
+                    DataSetSequence::from(vec![lut_item]),
+                ));
+            }
+            let frame = decode_frame(&object, 0).unwrap();
+
+            for (center, width) in windows {
+                let window = WindowLevel { center, width };
+                let drawn = grayscale_through_table(&frame.decoded, window)
+                    .unwrap_or_else(|| panic!("{case:?} is drawn through its table"));
+                let expected = decoder_drawing(&frame, VoiLutOption::Custom(window));
+
+                assert_eq!(
+                    first_difference(&drawn, &expected),
+                    None,
+                    "{case:?} with center {center} and width {width}"
+                );
+            }
+        }
+    }
+
+    /// A frame large enough to be drawn by several threads is drawn as the
+    /// decoder draws it, at the joins between the threads' parts as well.
+    #[test]
+    fn large_grayscale_frames_draw_through_their_table_as_the_decoder_draws_them() {
+        use super::{PIXELS_PER_THREAD, WindowLevel, grayscale_through_table};
+
+        // Three threads' worth of pixels, cycling through the 12-bit values.
+        let samples: Vec<u16> = (0..3 * PIXELS_PER_THREAD)
+            .map(|index| (index * 7 % 4093) as u16)
+            .collect();
+        let frame = decode_frame(&grayscale_image(16, 12, 0, "MONOCHROME1", &samples), 0).unwrap();
+        let window = WindowLevel {
+            center: 2000.0,
+            width: 3000.0,
+        };
+
+        let drawn = grayscale_through_table(&frame.decoded, window).unwrap();
+        let expected = decoder_drawing(&frame, VoiLutOption::Custom(window));
+        assert_eq!(first_difference(&drawn, &expected), None);
+    }
+
+    /// A requested or implicit window draws a grayscale frame as the decoder
+    /// does, with its overlays on top; a file's own window and the black page
+    /// behind an overlay are still drawn as before when no window is
+    /// requested.
+    #[test]
+    fn windowed_frames_with_overlays_are_drawn_as_before() {
+        let window = DicomWindow {
+            center: 2.0,
+            width: 3.0,
+        };
+        let custom = |window: DicomWindow| {
+            VoiLutOption::Custom(super::WindowLevel {
+                center: window.center,
+                width: window.width.max(1.0),
+            })
+        };
+        let mut overlaid = black_two_by_two_image_with_overlay_pixel();
+        overlaid.put_element(DataElement::new(
+            tags::PIXEL_DATA,
+            VR::OB,
+            PrimitiveValue::from(vec![0_u8, 1, 2, 3]),
+        ));
+        let overlaid = decode_frame(&overlaid, 0).unwrap();
+        let black_page = decode_frame(&black_two_by_two_image_with_overlay_pixel(), 0).unwrap();
+        let implicit = decode_frame(&signed_image("MONOCHROME1"), 0).unwrap();
+        let implicit_window = implicit.implicit_window.expect("no window of its own");
+
+        for (frame, requested, voi_lut) in [
+            (&overlaid, Some(window), custom(window)),
+            (&black_page, Some(window), custom(window)),
+            (&implicit, None, custom(implicit_window)),
+            (&implicit, Some(window), custom(window)),
+        ] {
+            assert_eq!(
+                render_frame(frame, requested).unwrap().rgba,
+                decoder_drawing(frame, voi_lut)
+            );
+        }
+        // The overlay pixel is white over the windowed samples.
+        assert_eq!(
+            render_frame(&overlaid, Some(window)).unwrap().rgba[12..],
+            [255; 4]
+        );
+        assert_eq!(
+            render_frame(&black_page, None).unwrap().rgba,
+            [[0, 0, 0, 255], [0, 0, 0, 255], [0, 0, 0, 255], [255; 4]].concat()
+        );
+
+        let mut file_window = sixteen_bit_image("MONOCHROME2", 12, 0, [0, 1, 2, 3]);
+        file_window.put_element(DataElement::new(tags::WINDOW_CENTER, VR::DS, "1"));
+        file_window.put_element(DataElement::new(tags::WINDOW_WIDTH, VR::DS, "1"));
+        let file_window = decode_frame(&file_window, 0).unwrap();
+        assert_eq!(
+            render_frame(&file_window, None).unwrap().rgba,
+            decoder_drawing(&file_window, VoiLutOption::Default)
+        );
     }
 }

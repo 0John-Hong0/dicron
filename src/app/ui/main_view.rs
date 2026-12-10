@@ -7,6 +7,7 @@ use super::toolbar::ToolbarAction;
 use super::{metadata_panel, status_bar as status, three_d, toolbar, viewer};
 use crate::app::DicronApp;
 use crate::app::state::ResizeSide;
+use crate::app::state::ViewerTool;
 use crate::settings::DicomTreeViewMode;
 use crate::theme;
 
@@ -51,8 +52,17 @@ pub(super) fn show(app: &mut DicronApp, ui: &mut egui::Ui, frame: &mut eframe::F
                     if let Some(action) = three_d::show_control_row(app, ui) {
                         app.handle_three_d_control_action(ui.ctx(), action);
                     }
-                } else if let Some(action) = viewer::show_controls(app, ui) {
-                    app.handle_viewer_control_action(ui.ctx(), action);
+                } else {
+                    if let Some(action) = viewer::show_controls(app, ui) {
+                        app.handle_viewer_control_action(ui.ctx(), action);
+                    }
+
+                    // The tools act on the 2D image only, so the 3D control row
+                    // replaces them along with the 2D controls.
+                    if app.settings.show_viewer_tools {
+                        ui.add(egui::Separator::default().spacing(theme::SPACE_XXS));
+                        viewer::show_tools(app, ui);
+                    }
                 }
             }
 
@@ -485,6 +495,748 @@ mod viewer_collapse_tests {
     }
 }
 
+#[cfg(test)]
+mod viewer_tools_tests {
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::app::frame_cache::DecodedCacheEntry;
+    use crate::app::state::{ThreeDMode, ViewMode, ViewportTransform, WindowLevel};
+    use crate::app::ui::overlay::VIEWER_ZOOM_DRAG_SENSITIVITY;
+    use crate::dicom::{DicomMetadata, DicomOverlayMetadata, monochrome_test_frame};
+    use crate::settings::AppSettings;
+
+    const TOOL_LABELS: [&str; 5] = ["W/L", "Pan", "Zoom", "Length", "Angle"];
+
+    /// The whole window, one frame, the way eframe shows the app.
+    fn show_window(
+        context: &egui::Context,
+        app: &mut DicronApp,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1_600.0, 900.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        context.run_ui(input, |ui| {
+            show(app, ui, &mut eframe::Frame::_new_kittest());
+        })
+    }
+
+    /// The app showing a 1 x 2 frame whose values span 0 to 61,440, so a
+    /// window/level drag moves 15 value units per point. `settings` replaces
+    /// the user's, and no update check starts.
+    fn app_showing_image(context: &egui::Context, settings: AppSettings) -> DicronApp {
+        let path = PathBuf::from("viewer-tools.dcm");
+        let mut app = DicronApp {
+            settings,
+            ..Default::default()
+        };
+        app.about_dialog.startup_check_pending = false;
+        app.decoded_cache.insert(DecodedCacheEntry {
+            path: path.clone(),
+            frame_index: 0,
+            frame: Ok(monochrome_test_frame(1, 2, &[0, 61_440])),
+            metadata: DicomMetadata {
+                curated_items: Vec::new(),
+                all_items: Vec::new(),
+                overlay: Default::default(),
+            },
+        });
+        assert!(app.load_dicom_path(context, path, 0, None));
+        // Lays the toolbar out at its final height.
+        show_window(context, &mut app, Vec::new());
+        show_window(context, &mut app, Vec::new());
+        app
+    }
+
+    /// Every text the frame painted, with where it was painted.
+    fn painted_texts(output: &egui::FullOutput) -> Vec<(String, egui::Rect)> {
+        fn collect(shape: &egui::Shape, texts: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    texts.push((
+                        text.galley.text().to_owned(),
+                        text.galley.rect.translate(text.pos.to_vec2()),
+                    ));
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        collect(shape, texts);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            collect(&clipped.shape, &mut texts);
+        }
+        texts
+    }
+
+    /// Where each text equal to `label` was painted, top to bottom.
+    fn text_rects(output: &egui::FullOutput, label: &str) -> Vec<egui::Rect> {
+        let mut rects: Vec<_> = painted_texts(output)
+            .into_iter()
+            .filter(|(text, _)| text == label)
+            .map(|(_, rect)| rect)
+            .collect();
+        rects.sort_by(|a, b| a.top().total_cmp(&b.top()));
+        rects
+    }
+
+    fn text_rect(output: &egui::FullOutput, label: &str) -> egui::Rect {
+        let rects = text_rects(output, label);
+        assert_eq!(rects.len(), 1, "{label}: {rects:?}");
+        rects[0]
+    }
+
+    /// Where the image on screen was painted.
+    fn image_rect(output: &egui::FullOutput, app: &DicronApp) -> egui::Rect {
+        let texture = app.loaded_image.as_ref().unwrap().texture.id();
+        output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Mesh(mesh) if mesh.texture_id == texture => Some(mesh.calc_bounds()),
+                _ => None,
+            })
+            .expect("the image is painted")
+    }
+
+    fn pointer_button(pos: egui::Pos2, button: egui::PointerButton, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn click(context: &egui::Context, app: &mut DicronApp, pos: egui::Pos2) {
+        let press = pointer_button(pos, egui::PointerButton::Primary, true);
+        show_window(context, app, vec![egui::Event::PointerMoved(pos), press]);
+        let release = pointer_button(pos, egui::PointerButton::Primary, false);
+        show_window(context, app, vec![release]);
+    }
+
+    /// Clicks the tools row's button labelled `label`.
+    fn click_tool(context: &egui::Context, app: &mut DicronApp, label: &str) {
+        let output = show_window(context, app, Vec::new());
+        click(context, app, text_rect(&output, label).center());
+    }
+
+    /// Clicks the `Tools` toggle at the end of the viewer controls row.
+    fn click_tools_toggle(context: &egui::Context, app: &mut DicronApp) {
+        let output = show_window(context, app, Vec::new());
+        let reset_display = text_rect(&output, "Reset Display");
+        let toggle = text_rects(&output, "Tools")
+            .into_iter()
+            .find(|rect| (rect.center().y - reset_display.center().y).abs() < 1.0)
+            .expect("the Tools toggle sits in the controls row");
+        click(context, app, toggle.center());
+    }
+
+    /// Drags across the image with `button` from `offset` off its centre by
+    /// `motion` points.
+    fn drag_image(
+        context: &egui::Context,
+        app: &mut DicronApp,
+        button: egui::PointerButton,
+        offset: egui::Vec2,
+        motion: egui::Vec2,
+    ) {
+        let output = show_window(context, app, Vec::new());
+        let start = image_rect(&output, app).center() + offset;
+        let press = pointer_button(start, button, true);
+        show_window(context, app, vec![egui::Event::PointerMoved(start), press]);
+        show_window(
+            context,
+            app,
+            vec![egui::Event::PointerMoved(start + motion)],
+        );
+        let release = pointer_button(start + motion, button, false);
+        show_window(context, app, vec![release]);
+    }
+
+    fn assert_rows_are_level(rects: &[egui::Rect]) {
+        for rect in rects {
+            assert!(
+                (rect.center().y - rects[0].center().y).abs() < 1.0,
+                "{rects:?}"
+            );
+        }
+    }
+
+    /// The tools row is the next row under the viewer controls, above the
+    /// image, and lists its label then W/L, Pan, Zoom, Length and Angle from
+    /// the left edge the controls row starts at.
+    #[test]
+    fn the_tools_row_sits_under_the_viewer_controls() {
+        let context = egui::Context::default();
+        let mut app = app_showing_image(&context, AppSettings::default());
+        let output = show_window(&context, &mut app, Vec::new());
+
+        let controls =
+            ["3D", "Reset Display", "Rotate 90°", "Loop"].map(|label| text_rect(&output, label));
+        let tools_labels = text_rects(&output, "Tools");
+        assert_eq!(tools_labels.len(), 2, "the toggle and the row label");
+        let row = [tools_labels[1]]
+            .into_iter()
+            .chain(TOOL_LABELS.map(|label| text_rect(&output, label)))
+            .collect::<Vec<_>>();
+
+        assert_rows_are_level(&controls);
+        assert_rows_are_level(&[controls[0], tools_labels[0]]);
+        assert_rows_are_level(&row);
+        assert!(
+            row.windows(2).all(|pair| pair[0].right() < pair[1].left()),
+            "{row:?}"
+        );
+        assert!(
+            (row[0].left() - controls[0].left()).abs() <= theme::SPACE_XS + 1.0,
+            "{row:?} {controls:?}"
+        );
+
+        let controls_bottom = controls
+            .iter()
+            .map(|rect| rect.bottom())
+            .fold(f32::MIN, f32::max);
+        let row_top = row.iter().map(|rect| rect.top()).fold(f32::MAX, f32::min);
+        assert!(controls_bottom < row_top, "{controls:?} {row:?}");
+        assert!(row[0].bottom() < image_rect(&output, &app).top());
+        let between = painted_texts(&output)
+            .into_iter()
+            .filter(|(_, rect)| rect.center().y > controls_bottom && rect.center().y < row_top)
+            .collect::<Vec<_>>();
+        assert!(between.is_empty(), "{between:?}");
+    }
+
+    /// W/L is selected at start, and a left-drag follows the tool clicked in
+    /// the row: Pan moves the image by the drag, Zoom zooms as a right-drag
+    /// does around the same point, and W/L moves the window by the drag step
+    /// of the frame's range, 15 units per point here.
+    #[test]
+    fn a_left_drag_on_the_image_follows_the_selected_tool() {
+        let context = egui::Context::default();
+        let mut app = app_showing_image(&context, AppSettings::default());
+        assert_eq!(app.viewer_tool, ViewerTool::WindowLevel);
+        let window = app.window_level.current();
+        let offset = egui::vec2(40.0, -30.0);
+
+        click_tool(&context, &mut app, "Pan");
+        drag_image(
+            &context,
+            &mut app,
+            egui::PointerButton::Primary,
+            offset,
+            egui::vec2(30.0, 20.0),
+        );
+        assert_eq!(app.viewer_tool, ViewerTool::Pan);
+        assert_eq!(
+            app.viewport_transform,
+            ViewportTransform {
+                pan: egui::vec2(30.0, 20.0),
+                ..Default::default()
+            }
+        );
+        assert_eq!(app.window_level.current(), window);
+
+        // From 1x zoom to 2x.
+        let zoom_motion = egui::vec2(0.0, std::f32::consts::LN_2 / VIEWER_ZOOM_DRAG_SENSITIVITY);
+        let mut right_dragged = app_showing_image(&context, AppSettings::default());
+        drag_image(
+            &context,
+            &mut right_dragged,
+            egui::PointerButton::Secondary,
+            offset,
+            zoom_motion,
+        );
+        assert!((right_dragged.viewport_transform.zoom - 2.0).abs() < 0.001);
+
+        app.viewport_transform = ViewportTransform::default();
+        click_tool(&context, &mut app, "Zoom");
+        drag_image(
+            &context,
+            &mut app,
+            egui::PointerButton::Primary,
+            offset,
+            zoom_motion,
+        );
+        assert_eq!(app.viewer_tool, ViewerTool::Zoom);
+        assert_eq!(app.viewport_transform, right_dragged.viewport_transform);
+        assert_eq!(app.window_level.current(), window);
+
+        let transform = app.viewport_transform;
+        click_tool(&context, &mut app, "W/L");
+        drag_image(
+            &context,
+            &mut app,
+            egui::PointerButton::Primary,
+            offset,
+            egui::vec2(10.0, 4.0),
+        );
+        assert_eq!(app.viewer_tool, ViewerTool::WindowLevel);
+        assert_eq!(app.viewport_transform, transform);
+        assert_eq!(
+            app.window_level.current(),
+            WindowLevel {
+                center: window.center + 4.0 * 15.0,
+                width: window.width + 10.0 * 15.0,
+            }
+        );
+    }
+
+    /// The Tools toggle removes the row and returns left-drag to W/L. The
+    /// choice is saved, here to a test file, and a start reading that file
+    /// leaves the row hidden until the toggle shows it again.
+    #[test]
+    fn hiding_the_tools_row_resets_left_drag_and_is_saved() {
+        let settings_path = std::env::temp_dir().join(format!(
+            "dicron-viewer-tools-settings-{}.txt",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&settings_path);
+        let context = egui::Context::default();
+        let mut app = app_showing_image(&context, AppSettings::stored_at(settings_path.clone()));
+
+        click_tool(&context, &mut app, "Pan");
+        assert_eq!(app.viewer_tool, ViewerTool::Pan);
+        click_tools_toggle(&context, &mut app);
+
+        let output = show_window(&context, &mut app, Vec::new());
+        assert_eq!(app.viewer_tool, ViewerTool::WindowLevel);
+        assert_eq!(text_rects(&output, "Tools").len(), 1, "only the toggle");
+        for label in TOOL_LABELS {
+            assert!(
+                text_rects(&output, label).is_empty(),
+                "{label} is still shown"
+            );
+        }
+        let window = app.window_level.current();
+        drag_image(
+            &context,
+            &mut app,
+            egui::PointerButton::Primary,
+            egui::Vec2::ZERO,
+            egui::vec2(10.0, 4.0),
+        );
+        assert_eq!(app.viewport_transform, ViewportTransform::default());
+        assert_eq!(
+            app.window_level.current(),
+            WindowLevel {
+                center: window.center + 4.0 * 15.0,
+                width: window.width + 10.0 * 15.0,
+            }
+        );
+
+        let mut restarted =
+            app_showing_image(&context, AppSettings::stored_at(settings_path.clone()));
+        assert!(!restarted.settings.show_viewer_tools);
+        let output = show_window(&context, &mut restarted, Vec::new());
+        assert!(text_rects(&output, "Pan").is_empty());
+
+        click_tools_toggle(&context, &mut restarted);
+        let output = show_window(&context, &mut restarted, Vec::new());
+        for label in TOOL_LABELS {
+            text_rect(&output, label);
+        }
+        assert!(AppSettings::stored_at(settings_path.clone()).show_viewer_tools);
+
+        std::fs::remove_file(settings_path).unwrap();
+    }
+
+    /// With no image on screen the tool buttons are shown but cannot be
+    /// chosen.
+    #[test]
+    fn the_tool_buttons_are_disabled_without_an_image() {
+        let context = egui::Context::default();
+        let mut app = DicronApp {
+            settings: AppSettings::default(),
+            selected_dicom_path: Some(PathBuf::from("not-loaded.dcm")),
+            ..Default::default()
+        };
+        app.about_dialog.startup_check_pending = false;
+        show_window(&context, &mut app, Vec::new());
+
+        for label in ["Pan", "Zoom", "Length", "Angle"] {
+            click_tool(&context, &mut app, label);
+            assert_eq!(app.viewer_tool, ViewerTool::WindowLevel, "{label}");
+        }
+    }
+
+    /// 3D views replace the 2D control row, and the tools row with it.
+    #[test]
+    fn the_tools_row_is_not_shown_in_3d() {
+        let context = egui::Context::default();
+        let mut app = app_showing_image(&context, AppSettings::default());
+        app.three_d.view_mode = ViewMode::ThreeD(ThreeDMode::Mpr);
+
+        let output = show_window(&context, &mut app, Vec::new());
+
+        text_rect(&output, "2D");
+        for label in ["Tools", "Clear measurements"]
+            .into_iter()
+            .chain(TOOL_LABELS)
+        {
+            assert!(text_rects(&output, label).is_empty(), "{label} is shown");
+        }
+    }
+
+    /// The app showing the first of two 40 x 40 slices, of 0.5 mm square
+    /// pixels, of a series held in memory. No update check starts.
+    fn app_showing_series(context: &egui::Context) -> DicronApp {
+        let mut app = DicronApp {
+            settings: AppSettings::default(),
+            ..Default::default()
+        };
+        app.about_dialog.startup_check_pending = false;
+        show_series(context, &mut app);
+        app
+    }
+
+    /// Indexes the series held in memory and shows its first slice.
+    fn show_series(context: &egui::Context, app: &mut DicronApp) {
+        app.index_in_memory_series(1);
+        for slice_index in 0..2 {
+            app.decoded_cache.insert(DecodedCacheEntry {
+                path: PathBuf::from(format!("in-memory-0-{slice_index}.dcm")),
+                frame_index: 0,
+                frame: Ok(monochrome_test_frame(40, 40, &[0, 4_000])),
+                metadata: DicomMetadata {
+                    curated_items: Vec::new(),
+                    all_items: Vec::new(),
+                    overlay: DicomOverlayMetadata {
+                        pixel_spacing_mm: Some([0.5, 0.5]),
+                        ..Default::default()
+                    },
+                },
+            });
+        }
+        assert!(app.load_slice_by_indices(context, 0, 0, 0, 0));
+        show_window(context, app, Vec::new());
+        show_window(context, app, Vec::new());
+    }
+
+    fn press_key(context: &egui::Context, app: &mut DicronApp, key: egui::Key) {
+        let press = egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        show_window(context, app, vec![press]);
+    }
+
+    /// Every shape the frame painted, outside any group.
+    fn painted_shapes(output: &egui::FullOutput) -> Vec<egui::Shape> {
+        fn flatten(shape: &egui::Shape, shapes: &mut Vec<egui::Shape>) {
+            match shape {
+                egui::Shape::Vec(nested) => {
+                    for shape in nested {
+                        flatten(shape, shapes);
+                    }
+                }
+                shape => shapes.push(shape.clone()),
+            }
+        }
+
+        let mut shapes = Vec::new();
+        for clipped in &output.shapes {
+            flatten(&clipped.shape, &mut shapes);
+        }
+        shapes
+    }
+
+    /// The opacity of the text `label` where it was painted. Button labels
+    /// take their colour from the text shape.
+    fn text_alpha(output: &egui::FullOutput, label: &str) -> u8 {
+        painted_shapes(output)
+            .iter()
+            .find_map(|shape| match shape {
+                egui::Shape::Text(text) if text.galley.text() == label => {
+                    Some(text.fallback_color.a())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{label} is painted"))
+    }
+
+    /// Whether the tools row's Clear measurements button is enabled: a
+    /// disabled button's label fades next to the enabled Pan button's.
+    fn clear_enabled(output: &egui::FullOutput) -> bool {
+        text_alpha(output, "Clear measurements") == text_alpha(output, "Pan")
+    }
+
+    /// The measurement labels painted, each once and in text order: a number
+    /// with one decimal, then mm, px or the degree sign.
+    fn measurement_labels(output: &egui::FullOutput) -> Vec<String> {
+        let mut labels: Vec<_> = painted_texts(output)
+            .into_iter()
+            .map(|(text, _)| text)
+            .filter(|text| {
+                [" mm", " px", "°"].iter().any(|unit| {
+                    text.strip_suffix(unit)
+                        .and_then(|number| number.split_once('.'))
+                        .is_some_and(|(whole, tenths)| {
+                            whole.parse::<u32>().is_ok()
+                                && tenths.len() == 1
+                                && tenths.parse::<u8>().is_ok()
+                        })
+                })
+            })
+            .collect();
+        labels.sort();
+        labels.dedup();
+        labels
+    }
+
+    /// Chooses Length and drags `motion` points from the centre of the image.
+    fn measure_length(context: &egui::Context, app: &mut DicronApp, motion: egui::Vec2) {
+        click_tool(context, app, "Length");
+        drag_image(
+            context,
+            app,
+            egui::PointerButton::Primary,
+            egui::Vec2::ZERO,
+            motion,
+        );
+    }
+
+    /// After Angle comes a separator, then Clear measurements, which can be
+    /// clicked only while the image shown has measurements.
+    #[test]
+    fn clear_measurements_follows_the_measuring_tools_after_a_separator() {
+        let context = egui::Context::default();
+        let mut app = app_showing_series(&context);
+        let output = show_window(&context, &mut app, Vec::new());
+
+        let row = ["Angle", "Clear measurements"].map(|label| text_rect(&output, label));
+        assert_rows_are_level(&row);
+        let [angle, clear] = row;
+        assert!(angle.right() < clear.left(), "{row:?}");
+        let separators = painted_shapes(&output)
+            .into_iter()
+            .filter(|shape| match shape {
+                egui::Shape::LineSegment {
+                    points: [top, bottom],
+                    ..
+                } => {
+                    top.x == bottom.x
+                        && angle.right() < top.x
+                        && top.x < clear.left()
+                        && top.y.min(bottom.y) < clear.center().y
+                        && clear.center().y < top.y.max(bottom.y)
+                }
+                _ => false,
+            })
+            .count();
+        assert_eq!(separators, 1);
+        assert!(!clear_enabled(&output));
+
+        measure_length(&context, &mut app, egui::vec2(100.0, 0.0));
+        let output = show_window(&context, &mut app, Vec::new());
+        assert_eq!(measurement_labels(&output).len(), 1);
+        assert!(clear_enabled(&output));
+    }
+
+    /// Each slice shows only the measurements drawn on it, and shows them
+    /// again when the viewer comes back to it.
+    #[test]
+    fn each_slice_keeps_its_own_measurements() {
+        let context = egui::Context::default();
+        let mut app = app_showing_series(&context);
+
+        measure_length(&context, &mut app, egui::vec2(100.0, 0.0));
+        let first = measurement_labels(&show_window(&context, &mut app, Vec::new()));
+        assert_eq!(first.len(), 1, "{first:?}");
+
+        press_key(&context, &mut app, egui::Key::ArrowDown);
+        let output = show_window(&context, &mut app, Vec::new());
+        assert!(!text_rects(&output, "Images: 2/2").is_empty());
+        assert!(measurement_labels(&output).is_empty());
+
+        drag_image(
+            &context,
+            &mut app,
+            egui::PointerButton::Primary,
+            egui::Vec2::ZERO,
+            egui::vec2(0.0, 150.0),
+        );
+        let second = measurement_labels(&show_window(&context, &mut app, Vec::new()));
+        assert_eq!(second.len(), 1, "{second:?}");
+        assert_ne!(second, first);
+
+        press_key(&context, &mut app, egui::Key::ArrowUp);
+        let output = show_window(&context, &mut app, Vec::new());
+        assert!(!text_rects(&output, "Images: 1/2").is_empty());
+        assert_eq!(measurement_labels(&output), first);
+
+        press_key(&context, &mut app, egui::Key::ArrowDown);
+        let output = show_window(&context, &mut app, Vec::new());
+        assert_eq!(measurement_labels(&output), second);
+    }
+
+    /// Clear measurements removes the measurements of the slice shown and
+    /// keeps the other slice's.
+    #[test]
+    fn clear_measurements_removes_only_the_shown_images_measurements() {
+        let context = egui::Context::default();
+        let mut app = app_showing_series(&context);
+        measure_length(&context, &mut app, egui::vec2(100.0, 0.0));
+        let first = measurement_labels(&show_window(&context, &mut app, Vec::new()));
+        press_key(&context, &mut app, egui::Key::ArrowDown);
+        measure_length(&context, &mut app, egui::vec2(0.0, 150.0));
+        measure_length(&context, &mut app, egui::vec2(-120.0, 0.0));
+        assert_eq!(
+            measurement_labels(&show_window(&context, &mut app, Vec::new())).len(),
+            2
+        );
+
+        click_tool(&context, &mut app, "Clear measurements");
+
+        let output = show_window(&context, &mut app, Vec::new());
+        assert!(measurement_labels(&output).is_empty());
+        assert!(!clear_enabled(&output));
+        press_key(&context, &mut app, egui::Key::ArrowUp);
+        let output = show_window(&context, &mut app, Vec::new());
+        assert_eq!(measurement_labels(&output), first);
+        assert!(clear_enabled(&output));
+    }
+
+    /// An angle with fewer than three points is dropped when another tool is
+    /// chosen or another slice is shown, so the next click with Angle starts
+    /// a new one.
+    #[test]
+    fn leaving_the_tool_or_the_slice_drops_an_unfinished_angle() {
+        type Leave = fn(&egui::Context, &mut DicronApp);
+        let change_tool: Leave = |context, app| {
+            click_tool(context, app, "Pan");
+            click_tool(context, app, "Angle");
+        };
+        let change_slice: Leave = |context, app| press_key(context, app, egui::Key::ArrowDown);
+
+        for (leave, description) in [(change_tool, "tool"), (change_slice, "slice")] {
+            let context = egui::Context::default();
+            let mut app = app_showing_series(&context);
+            click_tool(&context, &mut app, "Angle");
+            let output = show_window(&context, &mut app, Vec::new());
+            let vertex = image_rect(&output, &app).center();
+            let above = vertex + egui::vec2(0.0, -100.0);
+
+            click(&context, &mut app, vertex + egui::vec2(-100.0, 0.0));
+            click(&context, &mut app, vertex);
+            let output = show_window(&context, &mut app, vec![egui::Event::PointerMoved(above)]);
+            assert_eq!(measurement_labels(&output), ["90.0°"], "{description}");
+
+            leave(&context, &mut app);
+            click(&context, &mut app, above);
+
+            let output = show_window(
+                &context,
+                &mut app,
+                vec![egui::Event::PointerMoved(vertex + egui::vec2(100.0, 0.0))],
+            );
+            assert!(measurement_labels(&output).is_empty(), "{description}");
+            assert!(clear_enabled(&output), "{description}");
+        }
+    }
+
+    /// Hiding the tools row leaves the measurements on the image, and a
+    /// left-drag changes the window again instead of measuring.
+    #[test]
+    fn hiding_the_tools_row_keeps_the_measurements_shown() {
+        let context = egui::Context::default();
+        let mut app = app_showing_series(&context);
+        measure_length(&context, &mut app, egui::vec2(100.0, 0.0));
+        let labels = measurement_labels(&show_window(&context, &mut app, Vec::new()));
+        let window = app.window_level.current();
+
+        click_tools_toggle(&context, &mut app);
+        drag_image(
+            &context,
+            &mut app,
+            egui::PointerButton::Primary,
+            egui::vec2(0.0, 40.0),
+            egui::vec2(0.0, 120.0),
+        );
+
+        let output = show_window(&context, &mut app, Vec::new());
+        assert!(text_rects(&output, "Length").is_empty());
+        assert_eq!(measurement_labels(&output), labels);
+        assert_ne!(app.window_level.current(), window);
+    }
+
+    /// Opening a file drops the measurements of every image, so none come
+    /// back with the same images.
+    #[test]
+    fn opening_a_file_clears_every_measurement() {
+        let context = egui::Context::default();
+        let mut app = app_showing_series(&context);
+        measure_length(&context, &mut app, egui::vec2(100.0, 0.0));
+        press_key(&context, &mut app, egui::Key::ArrowDown);
+        measure_length(&context, &mut app, egui::vec2(0.0, 150.0));
+        assert_eq!(
+            measurement_labels(&show_window(&context, &mut app, Vec::new())).len(),
+            1
+        );
+
+        let other_file = std::env::temp_dir().join(format!(
+            "dicron-measurements-other-{}.dcm",
+            std::process::id()
+        ));
+        app.open_dicom_file_path(&context, other_file);
+        show_series(&context, &mut app);
+
+        for key in [None, Some(egui::Key::ArrowDown)] {
+            if let Some(key) = key {
+                press_key(&context, &mut app, key);
+            }
+            let output = show_window(&context, &mut app, Vec::new());
+            assert!(measurement_labels(&output).is_empty(), "{key:?}");
+            assert!(!clear_enabled(&output), "{key:?}");
+        }
+    }
+
+    /// 3D views show no 2D measurements and take none; back in 2D the
+    /// image's measurements are there as before.
+    #[test]
+    fn measurements_stay_out_of_3d() {
+        let context = egui::Context::default();
+        let mut app = app_showing_image(&context, AppSettings::default());
+        measure_length(&context, &mut app, egui::vec2(100.0, 0.0));
+        let output = show_window(&context, &mut app, Vec::new());
+        let labels = measurement_labels(&output);
+        assert_eq!(labels.len(), 1, "{labels:?}");
+        let center = image_rect(&output, &app).center();
+
+        app.three_d.view_mode = ViewMode::ThreeD(ThreeDMode::Mpr);
+        let output = show_window(&context, &mut app, Vec::new());
+        assert!(measurement_labels(&output).is_empty());
+        let press = pointer_button(center, egui::PointerButton::Primary, true);
+        show_window(
+            &context,
+            &mut app,
+            vec![egui::Event::PointerMoved(center), press],
+        );
+        let end = center + egui::vec2(0.0, 150.0);
+        show_window(&context, &mut app, vec![egui::Event::PointerMoved(end)]);
+        let release = pointer_button(end, egui::PointerButton::Primary, false);
+        show_window(&context, &mut app, vec![release]);
+
+        app.three_d.view_mode = ViewMode::TwoD;
+        let output = show_window(&context, &mut app, Vec::new());
+        assert_eq!(measurement_labels(&output), labels);
+    }
+}
+
 impl DicronApp {
     fn handle_toolbar_action(&mut self, context: &egui::Context, action: ToolbarAction) {
         match action {
@@ -528,6 +1280,13 @@ impl DicronApp {
                 self.apply_window_preset(context, preset);
             }
             viewer::ViewerControlAction::OpenEditWindowing => self.open_edit_windowing_dialog(),
+            viewer::ViewerControlAction::ShowTools(shown) => {
+                self.settings.set_show_viewer_tools(shown);
+                // Without the row, nothing could switch left-drag back.
+                if !shown {
+                    self.viewer_tool = ViewerTool::WindowLevel;
+                }
+            }
         }
     }
 }

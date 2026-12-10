@@ -14,6 +14,12 @@ This project uses semantic versioning while it remains practical for a small des
   Recover the readable tags when the pixel data is truncated.
 - Keep image shortcuts working when a button has keyboard focus, keep DICOM tag selections tied
   to their rows, and show the error banner's dismiss symbol.
+- Add a 2D Tools row for window/level, pan, zoom, length, and angle. Measurements stay with their
+  frames until another file or folder is opened. Lengths use millimetres when Pixel Spacing is
+  available and pixels otherwise.
+- Make window/level dragging more responsive on large grayscale images and scale the drag
+  sensitivity with the measured value range on high-bit-depth images.
+- Show the image dimensions in the 2D viewer's lower-left overlay.
 
 ## [0.7.0] - 2026-11-11
 

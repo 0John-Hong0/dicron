@@ -2,6 +2,8 @@
 
 mod controls;
 mod image_texture;
+mod measurements;
+mod tools;
 mod viewport;
 mod window_level;
 
@@ -15,6 +17,7 @@ pub(super) enum ViewerControlAction {
     RotateClockwise,
     ApplyWindowPreset(crate::app::state::WindowPreset),
     OpenEditWindowing,
+    ShowTools(bool),
 }
 
 pub(super) fn show_controls(
@@ -22,6 +25,10 @@ pub(super) fn show_controls(
     ui: &mut eframe::egui::Ui,
 ) -> Option<ViewerControlAction> {
     controls::show_control_row(app, ui)
+}
+
+pub(super) fn show_tools(app: &mut crate::app::DicronApp, ui: &mut eframe::egui::Ui) {
+    tools::show_tool_row(app, ui);
 }
 
 pub(super) fn show(app: &mut crate::app::DicronApp, ui: &mut eframe::egui::Ui) {

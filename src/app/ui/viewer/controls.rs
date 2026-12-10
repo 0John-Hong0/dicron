@@ -34,6 +34,7 @@ pub(super) fn show_control_row(
     let three_d_supported = app.series_supports_three_d();
     let gpu_available = app.three_d.gpu_available;
     let viewer_collapsed = app.panel_layout.viewer_collapsed();
+    let tools_shown = app.settings.show_viewer_tools;
 
     theme::toolbar_row(ui, |ui| {
         // A collapsed viewer has nothing to control: the row stays in place, disabled.
@@ -100,6 +101,16 @@ pub(super) fn show_control_row(
 
         ui.separator();
         app.show_autoplay_controls(ui);
+
+        ui.separator();
+
+        if ui
+            .add(egui::Button::new("Tools").selected(tools_shown))
+            .on_hover_text("Show or hide the tools that set what a left-drag on the image does")
+            .clicked()
+        {
+            action = Some(ViewerControlAction::ShowTools(!tools_shown));
+        }
     });
 
     action

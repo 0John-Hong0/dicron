@@ -17,6 +17,9 @@ mod model {
         pub(crate) image_orientation: Option<[f64; 6]>,
         /// The height of one pixel over its width, or `None` for square pixels.
         pub(crate) pixel_aspect_ratio: Option<f64>,
+        /// The spacing in millimetres between rows and columns, in that order,
+        /// when the Pixel Spacing element gives a usable size.
+        pub(crate) pixel_spacing_mm: Option<[f64; 2]>,
     }
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -186,9 +189,9 @@ mod overlay {
     use super::super::elements::{element_text, first_parsed, parsed_values};
     use super::model::DicomOverlayMetadata;
 
-    /// The most times taller than wide, or wider than tall, a pixel is shown.
-    /// Proportions beyond this are not a real pixel's, and would overflow or
-    /// vanish in the viewer's layout.
+    /// The most times taller than wide, or wider than tall, a pixel is shown
+    /// or measured. Proportions beyond this are not a real pixel's, and would
+    /// overflow or vanish in the viewer's layout.
     const MAX_PIXEL_ASPECT_RATIO: f64 = 1000.0;
 
     pub(super) fn extract_overlay_metadata(
@@ -208,20 +211,20 @@ mod overlay {
             first_parsed::<f64>(dicom_object, "SliceThickness").filter(|value| value.is_finite());
         let slice_location =
             first_parsed::<f64>(dicom_object, "SliceLocation").filter(|value| value.is_finite());
-        // Both list the vertical value first: the distance between rows, then
-        // between columns.
-        let pixel_aspect_ratio =
-            ["PixelSpacing", "PixelAspectRatio"]
-                .into_iter()
-                .find_map(|keyword| {
-                    let [row_value, column_value] = parsed_values(dicom_object, keyword)?;
-                    let ratio = row_value / column_value;
+        // Pixel Spacing and Pixel Aspect Ratio both list the row value first.
+        let pixel_size = |keyword| {
+            let [row_value, column_value] = parsed_values(dicom_object, keyword)?;
+            let ratio = row_value / column_value;
 
-                    (row_value > 0.0
-                        && column_value > 0.0
-                        && (1.0 / MAX_PIXEL_ASPECT_RATIO..=MAX_PIXEL_ASPECT_RATIO).contains(&ratio))
-                    .then_some(ratio)
-                });
+            (row_value > 0.0
+                && column_value > 0.0
+                && (1.0 / MAX_PIXEL_ASPECT_RATIO..=MAX_PIXEL_ASPECT_RATIO).contains(&ratio))
+            .then_some([row_value, column_value])
+        };
+        let pixel_spacing_mm = pixel_size("PixelSpacing");
+        let pixel_aspect_ratio = pixel_spacing_mm
+            .or_else(|| pixel_size("PixelAspectRatio"))
+            .map(|[row_value, column_value]| row_value / column_value);
 
         DicomOverlayMetadata {
             patient_label,
@@ -235,18 +238,22 @@ mod overlay {
             slice_location,
             image_orientation: parsed_values(dicom_object, "ImageOrientationPatient"),
             pixel_aspect_ratio,
+            pixel_spacing_mm,
         }
     }
 
     #[cfg(test)]
     mod tests {
-        use dicom_core::{DataElement, PrimitiveValue, VR};
+        use dicom_core::{DataElement, PrimitiveValue, Tag, VR};
         use dicom_dictionary_std::{tags, uids};
         use dicom_object::{FileDicomObject, FileMetaTableBuilder};
 
         use super::extract_overlay_metadata;
+        use crate::dicom::DicomOverlayMetadata;
 
-        fn pixel_aspect_ratio(spacing: Option<&str>, aspect_ratio: Option<&str>) -> Option<f64> {
+        /// The overlay metadata of a file holding the given elements, each
+        /// left out when its value is `None`.
+        fn overlay_metadata(elements: &[(Tag, VR, Option<&str>)]) -> DicomOverlayMetadata {
             let meta = FileMetaTableBuilder::new()
                 .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
                 .media_storage_sop_class_uid(uids::SECONDARY_CAPTURE_IMAGE_STORAGE)
@@ -254,22 +261,63 @@ mod overlay {
                 .build()
                 .unwrap();
             let mut object = FileDicomObject::new_empty_with_meta(meta);
-            if let Some(spacing) = spacing {
-                object.put_element(DataElement::new(
-                    tags::PIXEL_SPACING,
-                    VR::DS,
-                    PrimitiveValue::from(spacing),
-                ));
-            }
-            if let Some(aspect_ratio) = aspect_ratio {
-                object.put_element(DataElement::new(
-                    tags::PIXEL_ASPECT_RATIO,
-                    VR::IS,
-                    PrimitiveValue::from(aspect_ratio),
-                ));
+            for &(tag, vr, value) in elements {
+                if let Some(value) = value {
+                    object.put_element(DataElement::new(tag, vr, PrimitiveValue::from(value)));
+                }
             }
 
-            extract_overlay_metadata(&object).pixel_aspect_ratio
+            extract_overlay_metadata(&object)
+        }
+
+        fn pixel_aspect_ratio(spacing: Option<&str>, aspect_ratio: Option<&str>) -> Option<f64> {
+            overlay_metadata(&[
+                (tags::PIXEL_SPACING, VR::DS, spacing),
+                (tags::PIXEL_ASPECT_RATIO, VR::IS, aspect_ratio),
+            ])
+            .pixel_aspect_ratio
+        }
+
+        fn pixel_spacing_mm(
+            spacing: Option<&str>,
+            imager_spacing: Option<&str>,
+            aspect_ratio: Option<&str>,
+        ) -> Option<[f64; 2]> {
+            overlay_metadata(&[
+                (tags::PIXEL_SPACING, VR::DS, spacing),
+                (tags::IMAGER_PIXEL_SPACING, VR::DS, imager_spacing),
+                (tags::PIXEL_ASPECT_RATIO, VR::IS, aspect_ratio),
+            ])
+            .pixel_spacing_mm
+        }
+
+        #[test]
+        fn measurements_use_pixel_spacing_for_millimetres() {
+            assert_eq!(
+                pixel_spacing_mm(Some("0.5\\0.25"), Some("0.1\\0.1"), None),
+                Some([0.5, 0.25])
+            );
+            assert_eq!(pixel_spacing_mm(None, Some("0.2\\0.1"), Some("1\\1")), None);
+            for unusable in ["0\\0", "0\\1", "-1\\1", "1", "1\\x", "NaN\\1", "1001\\1"] {
+                assert_eq!(
+                    pixel_spacing_mm(Some(unusable), Some("0.1\\0.2"), None),
+                    None,
+                    "{unusable}"
+                );
+            }
+        }
+
+        /// The image is shown with the proportions it is measured with: Pixel
+        /// Spacing sets both.
+        #[test]
+        fn pixel_spacing_sets_the_shown_proportions_it_measures_with() {
+            let metadata = overlay_metadata(&[
+                (tags::PIXEL_SPACING, VR::DS, Some("0.6\\0.3")),
+                (tags::PIXEL_ASPECT_RATIO, VR::IS, Some("1\\1")),
+            ]);
+
+            assert_eq!(metadata.pixel_spacing_mm, Some([0.6, 0.3]));
+            assert_eq!(metadata.pixel_aspect_ratio, Some(2.0));
         }
 
         #[test]

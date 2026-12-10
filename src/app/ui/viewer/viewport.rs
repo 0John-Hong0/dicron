@@ -2,19 +2,64 @@
 
 use eframe::egui;
 
-use super::{controls, image_texture::fit_image_to_available_space};
+use super::{controls, image_texture::fit_image_to_available_space, measurements};
 use crate::app::DicronApp;
-use crate::app::state::ViewportTransform;
+use crate::app::state::{ViewerTool, ViewportTransform};
 use crate::app::ui::overlay::{
-    OVERLAY_FONT_SIZE, OVERLAY_MARGIN, identification_overlay_text, join_overlay_lines,
-    paint_overlay_text, paint_transformed_image, transformed_image_rect, transformed_image_uv,
-    zoom_viewport_around_pointer,
+    OVERLAY_FONT_SIZE, OVERLAY_MARGIN, displayed_image_uv, identification_overlay_text,
+    join_overlay_lines, paint_overlay_text, paint_transformed_image, transformed_image_rect,
+    transformed_image_uv, zoom_viewport_around_pointer,
 };
 use crate::dicom::dominant_patient_direction;
 use crate::dicom::{DicomOverlayMetadata, PixelProbeValue};
 use crate::theme;
 
 const OVERLAY_BLOCK_GAP: f32 = theme::SPACE_LG;
+
+/// Where the shown frame's pixels are on screen.
+#[derive(Clone, Copy)]
+pub(super) struct ImagePlacement {
+    /// Where the image is painted, once zoomed, panned and turned.
+    pub(super) rect: egui::Rect,
+    /// The frame's size in pixels, columns then rows.
+    pub(super) size: [usize; 2],
+    pub(super) transform: ViewportTransform,
+}
+
+impl ImagePlacement {
+    /// The image point under `screen_position`, in pixels from the top-left
+    /// corner of the stored frame. Off the image it falls outside the frame.
+    pub(super) fn image_point(self, screen_position: egui::Pos2) -> egui::Pos2 {
+        let relative = (screen_position - self.rect.min) / self.rect.size();
+        let (u, v) = transformed_image_uv(relative.x, relative.y, self.transform);
+
+        egui::pos2(u * self.size[0] as f32, v * self.size[1] as f32)
+    }
+
+    /// Where the image point `image_point` is shown.
+    pub(super) fn screen_point(self, image_point: egui::Pos2) -> egui::Pos2 {
+        let (u, v) = displayed_image_uv(
+            image_point.x / self.size[0] as f32,
+            image_point.y / self.size[1] as f32,
+            self.transform,
+        );
+
+        self.rect.min + egui::vec2(u, v) * self.rect.size()
+    }
+
+    /// The image point under `screen_position`, if it is over the image.
+    pub(super) fn point_on_image(self, screen_position: egui::Pos2) -> Option<egui::Pos2> {
+        self.rect
+            .contains(screen_position)
+            .then(|| self.image_point(screen_position))
+    }
+
+    /// The image point under `screen_position`, or at the nearest edge of the
+    /// image when it is off it.
+    pub(super) fn clamped_point(self, screen_position: egui::Pos2) -> egui::Pos2 {
+        self.image_point(self.rect.clamp(screen_position))
+    }
+}
 
 pub(super) fn show(app: &mut DicronApp, ui: &mut egui::Ui) {
     let raw_available_size = ui.available_size();
@@ -58,22 +103,28 @@ pub(super) fn show(app: &mut DicronApp, ui: &mut egui::Ui) {
 
     app.handle_viewer_scroll(ui.ctx(), is_pointer_over_viewer);
 
-    if app.loaded_image.is_some() && viewer_response.dragged_by(egui::PointerButton::Primary) {
-        app.handle_window_level_drag(ui.ctx(), &viewer_response);
-    }
-
     if app.loaded_image.is_some() {
+        let tool = app.viewer_tool;
+
+        if tool_drag(
+            &viewer_response,
+            ViewerTool::WindowLevel,
+            tool,
+            egui::Response::dragged_by,
+        ) {
+            app.handle_window_level_drag(ui.ctx(), &viewer_response);
+        }
+
         handle_viewport_transform(
             &mut app.viewport_transform,
             &mut app.viewport_zoom_anchor,
             viewer_rect,
             &viewer_response,
+            tool,
         );
 
-        if viewer_response.dragged_by(egui::PointerButton::Middle) {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-        } else if viewer_response.dragged_by(egui::PointerButton::Secondary) {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+        if let Some(cursor) = tool_cursor(&viewer_response, tool) {
+            ui.ctx().set_cursor_icon(cursor);
         }
     }
 
@@ -99,16 +150,26 @@ pub(super) fn show(app: &mut DicronApp, ui: &mut egui::Ui) {
         );
 
         if fitted_image_size.x > 0.0 && fitted_image_size.y > 0.0 {
-            let image_rect =
-                transformed_image_rect(viewer_rect, fitted_image_size, app.viewport_transform);
+            let image = ImagePlacement {
+                rect: transformed_image_rect(
+                    viewer_rect,
+                    fitted_image_size,
+                    app.viewport_transform,
+                ),
+                size: loaded_image.source_size,
+                transform: app.viewport_transform,
+            };
+            let painter = ui.painter().with_clip_rect(viewer_rect);
             paint_transformed_image(
-                &ui.painter().with_clip_rect(viewer_rect),
+                &painter,
                 loaded_image.texture.id(),
-                image_rect,
-                app.viewport_transform,
+                image.rect,
+                image.transform,
             );
 
-            show_viewer_overlays(app, ui, viewer_rect, image_rect, loaded_image.source_size);
+            measurements::handle_input(app, &viewer_response, image);
+            measurements::paint(app, &painter, &viewer_response, image);
+            show_viewer_overlays(app, ui, viewer_rect, image);
         }
     } else if let Some(reason) = &app.undisplayable_frame {
         // A selected frame that cannot be shown says why in the image's place,
@@ -146,11 +207,52 @@ fn paint_viewer_message(ui: &egui::Ui, viewer_rect: egui::Rect, message: &str) -
     rect
 }
 
+/// Whether `event` happened to a drag that does what `tool` does: a drag
+/// with the tool's own button, if it has one, or a left-drag while `tool` is
+/// the `selected` one. Right-drag always zooms and middle-drag always pans.
+fn tool_drag(
+    response: &egui::Response,
+    tool: ViewerTool,
+    selected: ViewerTool,
+    event: fn(&egui::Response, egui::PointerButton) -> bool,
+) -> bool {
+    let own_button = match tool {
+        ViewerTool::WindowLevel | ViewerTool::Length | ViewerTool::Angle => None,
+        ViewerTool::Pan => Some(egui::PointerButton::Middle),
+        ViewerTool::Zoom => Some(egui::PointerButton::Secondary),
+    };
+
+    own_button.is_some_and(|button| event(response, button))
+        || (tool == selected && event(response, egui::PointerButton::Primary))
+}
+
+/// The cursor of a pan or zoom drag in progress, or else, over the image,
+/// the cursor of the selected tool.
+fn tool_cursor(response: &egui::Response, selected: ViewerTool) -> Option<egui::CursorIcon> {
+    let dragging = |tool| tool_drag(response, tool, selected, egui::Response::dragged_by);
+
+    if dragging(ViewerTool::Pan) {
+        Some(egui::CursorIcon::Grabbing)
+    } else if dragging(ViewerTool::Zoom) {
+        Some(egui::CursorIcon::ResizeVertical)
+    } else if response.hovered() {
+        match selected {
+            ViewerTool::WindowLevel => None,
+            ViewerTool::Pan => Some(egui::CursorIcon::Grab),
+            ViewerTool::Zoom => Some(egui::CursorIcon::ResizeVertical),
+            ViewerTool::Length | ViewerTool::Angle => Some(egui::CursorIcon::Crosshair),
+        }
+    } else {
+        None
+    }
+}
+
 fn handle_viewport_transform(
     transform: &mut ViewportTransform,
     zoom_anchor: &mut Option<egui::Pos2>,
     viewer_rect: egui::Rect,
     response: &egui::Response,
+    selected: ViewerTool,
 ) {
     if response.double_clicked_by(egui::PointerButton::Primary) {
         *transform = ViewportTransform::default();
@@ -158,11 +260,13 @@ fn handle_viewport_transform(
         return;
     }
 
-    if response.drag_started_by(egui::PointerButton::Secondary) {
+    let zoom_drag = |event| tool_drag(response, ViewerTool::Zoom, selected, event);
+
+    if zoom_drag(egui::Response::drag_started_by) {
         *zoom_anchor = response.interact_pointer_pos();
     }
 
-    if response.dragged_by(egui::PointerButton::Secondary) {
+    if zoom_drag(egui::Response::dragged_by) {
         let anchor = zoom_anchor
             .or_else(|| response.interact_pointer_pos())
             .unwrap_or_else(|| viewer_rect.center());
@@ -172,12 +276,17 @@ fn handle_viewport_transform(
             viewer_rect.center(),
             anchor,
         );
-    } else if response.dragged_by(egui::PointerButton::Middle) {
+    } else if tool_drag(
+        response,
+        ViewerTool::Pan,
+        selected,
+        egui::Response::dragged_by,
+    ) {
         *zoom_anchor = None;
         transform.pan += response.drag_delta();
     }
 
-    if response.drag_stopped_by(egui::PointerButton::Secondary) {
+    if zoom_drag(egui::Response::drag_stopped_by) {
         *zoom_anchor = None;
     }
 }
@@ -186,8 +295,7 @@ fn show_viewer_overlays(
     app: &DicronApp,
     ui: &egui::Ui,
     viewer_rect: egui::Rect,
-    image_rect: egui::Rect,
-    image_size: [usize; 2],
+    image: ImagePlacement,
 ) {
     let metadata = app.metadata.overlay.as_ref();
     let available_overlay_width =
@@ -226,15 +334,14 @@ fn show_viewer_overlays(
         );
     }
 
-    let bottom_left_text = bottom_left_overlay_text(app, metadata);
+    let bottom_left_text = bottom_left_overlay_text(app, metadata, image.size);
 
     let mut bottom_right_lines = Vec::with_capacity(2);
     if let Some(pointer_position) = ui.input(|input_state| input_state.pointer.hover_pos())
         && let Some(probe_text) = pixel_probe_overlay_text(
             app,
             pointer_position,
-            image_rect,
-            image_size,
+            image,
             metadata.and_then(|metadata| metadata.modality.as_deref()),
         )
     {
@@ -251,22 +358,20 @@ fn show_viewer_overlays(
     let bottom_right_text = bottom_right_lines.join("\n");
     let (bottom_left_max_width, bottom_right_max_width) = paired_overlay_widths(
         ui.painter(),
-        bottom_left_text.as_deref(),
+        Some(&bottom_left_text),
         Some(&bottom_right_text),
         available_overlay_width,
         0.4,
     );
 
-    if let Some(text) = bottom_left_text {
-        paint_overlay_text(
-            ui.painter(),
-            viewer_rect.left_bottom() + egui::vec2(OVERLAY_MARGIN, -OVERLAY_MARGIN),
-            egui::Align2::LEFT_BOTTOM,
-            &text,
-            bottom_left_max_width,
-            corner_max_height,
-        );
-    }
+    paint_overlay_text(
+        ui.painter(),
+        viewer_rect.left_bottom() + egui::vec2(OVERLAY_MARGIN, -OVERLAY_MARGIN),
+        egui::Align2::LEFT_BOTTOM,
+        &bottom_left_text,
+        bottom_left_max_width,
+        corner_max_height,
+    );
 
     paint_overlay_text(
         ui.painter(),
@@ -310,11 +415,14 @@ fn top_right_overlay_text(metadata: Option<&DicomOverlayMetadata>) -> Option<Str
     join_overlay_lines([metadata.manufacturer.as_deref(), study_datetime.as_deref()])
 }
 
+/// The slice details and, last, the size of the image shown, `image_size`
+/// being its columns and rows.
 fn bottom_left_overlay_text(
     app: &DicronApp,
     metadata: Option<&DicomOverlayMetadata>,
-) -> Option<String> {
-    let mut lines = Vec::with_capacity(3);
+    image_size: [usize; 2],
+) -> String {
+    let mut lines = Vec::with_capacity(4);
 
     if let Some(metadata) = metadata {
         lines.push(format_measurement("ST", metadata.slice_thickness));
@@ -328,7 +436,10 @@ fn bottom_left_overlay_text(
         lines.push(slice_text);
     }
 
-    (!lines.is_empty()).then(|| lines.join("\n"))
+    let [columns, rows] = image_size;
+    lines.push(format!("Size: {columns} × {rows}"));
+
+    lines.join("\n")
 }
 
 fn format_study_datetime(date: Option<&str>, time: Option<&str>) -> Option<String> {
@@ -396,16 +507,10 @@ fn window_overlay_text(center: f64, width: f64) -> String {
 fn pixel_probe_overlay_text(
     app: &DicronApp,
     pointer_position: egui::Pos2,
-    image_rect: egui::Rect,
-    image_size: [usize; 2],
+    image: ImagePlacement,
     modality: Option<&str>,
 ) -> Option<String> {
-    let (x, y) = image_pixel_coordinates(
-        pointer_position,
-        image_rect,
-        image_size,
-        app.viewport_transform,
-    )?;
+    let (x, y) = image_pixel_coordinates(pointer_position, image)?;
     let (path, frame_index) = app.current_frame_key.as_ref()?;
     let entry = app.decoded_cache.peek(path, *frame_index)?;
     let value = entry.frame.as_ref().ok()?.pixel_probe(x, y)?;
@@ -427,20 +532,18 @@ fn pixel_probe_overlay_text(
 
 fn image_pixel_coordinates(
     pointer_position: egui::Pos2,
-    image_rect: egui::Rect,
-    image_size: [usize; 2],
-    transform: ViewportTransform,
+    image: ImagePlacement,
 ) -> Option<(usize, usize)> {
-    if !image_rect.contains(pointer_position) || image_size[0] == 0 || image_size[1] == 0 {
+    let [columns, rows] = image.size;
+    if columns == 0 || rows == 0 {
         return None;
     }
 
-    let relative = (pointer_position - image_rect.min) / image_rect.size();
-    let (source_u, source_v) = transformed_image_uv(relative.x, relative.y, transform);
-    let x = (source_u * image_size[0] as f32).floor() as usize;
-    let y = (source_v * image_size[1] as f32).floor() as usize;
+    let point = image.point_on_image(pointer_position)?;
+    let x = point.x.floor() as usize;
+    let y = point.y.floor() as usize;
 
-    Some((x.min(image_size[0] - 1), y.min(image_size[1] - 1)))
+    Some((x.min(columns - 1), y.min(rows - 1)))
 }
 
 fn format_probe_number(value: f64) -> String {
@@ -513,12 +616,13 @@ fn overlay_text_width(painter: &egui::Painter, text: &str, font: &egui::FontId) 
 mod tests {
     use eframe::egui;
 
+    use super::super::measurements::MEASUREMENT_COLOR;
     use super::{
-        dominant_patient_direction, format_dicom_date, format_dicom_time, format_probe_number,
-        image_pixel_coordinates, side_orientation_markers, slice_overlay_text,
+        ImagePlacement, dominant_patient_direction, format_dicom_date, format_dicom_time,
+        format_probe_number, image_pixel_coordinates, side_orientation_markers, slice_overlay_text,
         transformed_image_rect, window_overlay_text, zoom_viewport_around_pointer,
     };
-    use crate::app::state::ViewportTransform;
+    use crate::app::state::{Measurement, ViewerTool, ViewportTransform};
     use crate::app::ui::overlay::VIEWER_ZOOM_DRAG_SENSITIVITY;
     use dicom_core::{DataElement, PrimitiveValue, Tag, VR};
     use dicom_dictionary_std::{tags, uids};
@@ -701,7 +805,16 @@ mod tests {
         pointer: Option<egui::Pos2>,
     ) -> Vec<egui::Shape> {
         let events = pointer.map(egui::Event::PointerMoved).into_iter().collect();
-        let output = context.run_ui(viewer_input(events), |ui| {
+        paint_viewer_with(context, app, viewer_input(events))
+    }
+
+    /// Everything the viewer paints in one frame of `input`.
+    fn paint_viewer_with(
+        context: &egui::Context,
+        app: &mut crate::app::DicronApp,
+        input: egui::RawInput,
+    ) -> Vec<egui::Shape> {
+        let output = context.run_ui(input, |ui| {
             egui::CentralPanel::default().show_inside(ui, |ui| super::show(app, ui));
         });
 
@@ -730,6 +843,193 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// The overlay lines painted in one quarter of `screen`, top to bottom,
+    /// each with the rect of its text.
+    fn quarter_lines(
+        shapes: &[egui::Shape],
+        screen: egui::Rect,
+        [right, bottom]: [bool; 2],
+    ) -> Vec<(String, egui::Rect)> {
+        let mut lines: Vec<_> = shapes
+            .iter()
+            .filter_map(|shape| match shape {
+                egui::Shape::Text(text) => Some((
+                    text.galley.text().to_owned(),
+                    egui::Rect::from_min_size(text.pos, text.galley.size()),
+                )),
+                _ => None,
+            })
+            .filter(|(_, rect)| {
+                (rect.center().x > screen.center().x) == right
+                    && (rect.center().y > screen.center().y) == bottom
+            })
+            .collect();
+        lines.sort_by(|(_, a), (_, b)| a.top().total_cmp(&b.top()));
+        // Each line is painted over its own shadow, one point lower.
+        lines.dedup_by(|(below, _), (above, _)| below == above);
+        lines
+    }
+
+    fn bottom_left_lines(shapes: &[egui::Shape]) -> Vec<String> {
+        let screen = viewer_input(Vec::new()).screen_rect.unwrap();
+        quarter_lines(shapes, screen, [false, true])
+            .into_iter()
+            .map(|(text, _)| text)
+            .collect()
+    }
+
+    /// The slice details of a CT slice, then its columns by rows, are the
+    /// lines in the lower left corner.
+    #[test]
+    fn the_lower_left_overlay_ends_with_the_image_size() {
+        let context = egui::Context::default();
+        let mut app = app_showing_image(&context, "size-ct", [512, 512], &CT_SLICE_ELEMENTS);
+
+        let lines = bottom_left_lines(&paint_viewer(&context, &mut app, None));
+
+        assert_eq!(
+            lines,
+            [
+                "ST: 5.00 mm",
+                "SL: -12.50 mm",
+                "Images: 1/1",
+                "Size: 512 × 512"
+            ]
+        );
+    }
+
+    const CT_SLICE_ELEMENTS: [(Tag, VR, &str); 3] = [
+        (tags::MODALITY, VR::CS, "CT"),
+        (tags::SLICE_THICKNESS, VR::DS, "5"),
+        (tags::SLICE_LOCATION, VR::DS, "-12.5"),
+    ];
+
+    /// The size is the image's columns by its rows, however the view flips,
+    /// turns or zooms it.
+    #[test]
+    fn the_image_size_is_columns_by_rows_in_any_view() {
+        let context = egui::Context::default();
+        let mut app = app_showing_image(&context, "size-turned", [300, 200], &[]);
+
+        for transform in [
+            ViewportTransform::default(),
+            ViewportTransform {
+                rotation_quarters: 1,
+                ..Default::default()
+            },
+            ViewportTransform {
+                rotation_quarters: 3,
+                flip_horizontal: true,
+                ..Default::default()
+            },
+            ViewportTransform {
+                zoom: 4.0,
+                pan: egui::vec2(-150.0, 60.0),
+                flip_vertical: true,
+                ..Default::default()
+            },
+        ] {
+            app.viewport_transform = transform;
+
+            let lines = bottom_left_lines(&paint_viewer(&context, &mut app, None));
+
+            assert_eq!(
+                lines.last().map(String::as_str),
+                Some("Size: 300 × 200"),
+                "{transform:?}"
+            );
+        }
+    }
+
+    /// Nothing is shown, so no size is either.
+    #[test]
+    fn no_image_size_is_shown_without_an_image() {
+        let context = egui::Context::default();
+        let mut app = crate::app::DicronApp::default();
+
+        let texts = painted_texts(&paint_viewer(&context, &mut app, None));
+
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == "Open a DICOM file or folder.")
+        );
+        assert!(!texts.iter().any(|text| text.contains("Size")), "{texts:?}");
+    }
+
+    /// In a viewer too small for every line, the size stays the last line of
+    /// the lower left corner, which drops lines from its top rather than reach
+    /// the upper corner, and shares the width with the lower right corner,
+    /// truncating its lines rather than overlap it.
+    #[test]
+    fn a_small_viewer_keeps_the_lower_left_overlay_inside_its_corner() {
+        let context = egui::Context::default();
+        let mut elements = CT_SLICE_ELEMENTS.to_vec();
+        elements.extend([
+            (tags::PATIENT_NAME, VR::PN, "Doe^Jane"),
+            (tags::STUDY_DESCRIPTION, VR::LO, "Chest"),
+            (tags::SERIES_DESCRIPTION, VR::LO, "Axial 5 mm"),
+        ]);
+        let mut app = app_showing_image(&context, "size-small", [512, 512], &elements);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(260.0, 150.0));
+
+        let shapes = paint_viewer_with(
+            &context,
+            &mut app,
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..viewer_input(Vec::new())
+            },
+        );
+        let lower_left = quarter_lines(&shapes, screen, [false, true]);
+        let lower_right = quarter_lines(&shapes, screen, [true, true]);
+        let upper_left = quarter_lines(&shapes, screen, [false, false]);
+
+        let full_lines = [
+            "ST: 5.00 mm",
+            "SL: -12.50 mm",
+            "Images: 1/1",
+            "Size: 512 × 512",
+        ];
+        assert!(
+            (1..full_lines.len()).contains(&lower_left.len()),
+            "{lower_left:?}"
+        );
+        for ((painted, _), full) in lower_left
+            .iter()
+            .zip(&full_lines[full_lines.len() - lower_left.len()..])
+        {
+            assert!(
+                painted == full
+                    || painted
+                        .strip_suffix("...")
+                        .is_some_and(|start| full.starts_with(start)),
+                "{painted} is not {full}"
+            );
+        }
+        assert!(!lower_right.is_empty() && !upper_left.is_empty());
+        let lower_left_right = lower_left
+            .iter()
+            .map(|(_, rect)| rect.right())
+            .fold(0.0, f32::max);
+        let lower_right_left = lower_right
+            .iter()
+            .map(|(_, rect)| rect.left())
+            .fold(f32::INFINITY, f32::min);
+        assert!(
+            lower_left_right <= lower_right_left,
+            "{lower_left:?} {lower_right:?}"
+        );
+        let upper_left_bottom = upper_left
+            .iter()
+            .map(|(_, rect)| rect.bottom())
+            .fold(0.0, f32::max);
+        assert!(
+            lower_left[0].1.top() >= upper_left_bottom,
+            "{upper_left:?} {lower_left:?}"
+        );
     }
 
     /// Where the image is painted, and the texture it is painted from.
@@ -859,6 +1159,10 @@ mod tests {
             assert_eq!(
                 probed_pixel(&context, &mut app, image_rect, fraction),
                 expected_pixel
+            );
+            assert_eq!(
+                bottom_left_lines(&paint_viewer(&context, &mut app, None)).last(),
+                Some(&format!("Size: {} × {}", size[0], size[1]))
             );
         }
     }
@@ -1132,26 +1436,17 @@ mod tests {
 
     #[test]
     fn pointer_position_maps_to_fitted_image_pixels() {
-        let image_rect = egui::Rect::from_min_max(egui::pos2(10.0, 20.0), egui::pos2(210.0, 120.0));
+        let image = ImagePlacement {
+            rect: egui::Rect::from_min_max(egui::pos2(10.0, 20.0), egui::pos2(210.0, 120.0)),
+            size: [400, 200],
+            transform: ViewportTransform::default(),
+        };
 
         assert_eq!(
-            image_pixel_coordinates(
-                egui::pos2(110.0, 70.0),
-                image_rect,
-                [400, 200],
-                ViewportTransform::default(),
-            ),
+            image_pixel_coordinates(egui::pos2(110.0, 70.0), image),
             Some((200, 100))
         );
-        assert_eq!(
-            image_pixel_coordinates(
-                egui::pos2(9.0, 70.0),
-                image_rect,
-                [400, 200],
-                ViewportTransform::default(),
-            ),
-            None
-        );
+        assert_eq!(image_pixel_coordinates(egui::pos2(9.0, 70.0), image), None);
     }
 
     #[test]
@@ -1189,6 +1484,584 @@ mod tests {
         assert_approximately_equal(transform.zoom, 2.0);
         assert_approximately_equal(transformed_anchor.x, anchor.x);
         assert_approximately_equal(transformed_anchor.y, anchor.y);
+    }
+
+    /// Each frame of a window/level drag paints the image from a texture that
+    /// holds the frame drawn with the window dragged to, as a fresh upload of
+    /// that drawing would.
+    #[test]
+    fn window_level_drag_paints_the_frame_with_the_dragged_window() {
+        let context = egui::Context::default();
+        let mut app = app_showing_image(&context, "window-level-drag", [64, 32], &[]);
+        let start = egui::pos2(300.0, 200.0);
+        let run = |app: &mut crate::app::DicronApp, event| {
+            context.run_ui(viewer_input(vec![event]), |ui| {
+                egui::CentralPanel::default().show_inside(ui, |ui| super::show(app, ui));
+            })
+        };
+
+        run(&mut app, egui::Event::PointerMoved(start));
+        run(
+            &mut app,
+            egui::Event::PointerButton {
+                pos: start,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        );
+        let mut windows_seen = vec![app.window_level.current()];
+        for step in 1..=3 {
+            let pointer = start + egui::vec2(20.0, 10.0) * step as f32;
+            let output = run(&mut app, egui::Event::PointerMoved(pointer));
+            windows_seen.push(app.window_level.current());
+
+            let (path, frame_index) = app.current_frame_key.clone().unwrap();
+            let window = app.effective_window();
+            let entry = app.decoded_cache.get(&path, frame_index).unwrap();
+            let drawn = crate::dicom::render_frame(entry.frame.as_ref().unwrap(), window).unwrap();
+            let expected =
+                egui::ColorImage::from_rgba_unmultiplied([drawn.width, drawn.height], &drawn.rgba);
+            let painted = output
+                .shapes
+                .into_iter()
+                .find_map(|clipped| match clipped.shape {
+                    egui::Shape::Mesh(mesh) => Some(mesh.texture_id),
+                    _ => None,
+                })
+                .expect("the image is painted");
+            let sent = output
+                .textures_delta
+                .set
+                .iter()
+                .rfind(|(id, _)| *id == painted)
+                .map(|(_, delta)| {
+                    let egui::ImageData::Color(image) = &delta.image;
+                    egui::ColorImage::clone(image)
+                });
+            assert_eq!(sent, Some(expected), "drag step {step}");
+        }
+        assert!(
+            windows_seen.windows(2).all(|pair| pair[0] != pair[1]),
+            "{windows_seen:?}"
+        );
+    }
+
+    /// One frame of the viewer showing `app`.
+    fn show_viewer(
+        context: &egui::Context,
+        app: &mut crate::app::DicronApp,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        context.run_ui(viewer_input(events), |ui| {
+            egui::CentralPanel::default().show_inside(ui, |ui| super::show(app, ui));
+        })
+    }
+
+    fn pointer_button(pos: egui::Pos2, button: egui::PointerButton, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    /// What one drag over the image left behind, and the cursor it showed.
+    struct ToolDrag {
+        transform: ViewportTransform,
+        window_moved: bool,
+        cursor: egui::CursorIcon,
+        /// Whether a measurement is painted once the drag is over.
+        measured: bool,
+    }
+
+    /// Shows an image with `tool` selected and drags across it with `button`
+    /// by `motion` points, starting off its centre.
+    fn drag_with_tool(
+        label: &str,
+        tool: ViewerTool,
+        button: egui::PointerButton,
+        motion: egui::Vec2,
+    ) -> ToolDrag {
+        let context = egui::Context::default();
+        let mut app = app_showing_image(&context, label, [4, 4], &[]);
+        app.viewer_tool = tool;
+        let window = app.window_level.current();
+        let start = egui::pos2(250.0, 150.0);
+
+        show_viewer(&context, &mut app, Vec::new());
+        let press = pointer_button(start, button, true);
+        show_viewer(
+            &context,
+            &mut app,
+            vec![egui::Event::PointerMoved(start), press],
+        );
+        let output = show_viewer(
+            &context,
+            &mut app,
+            vec![egui::Event::PointerMoved(start + motion)],
+        );
+        show_viewer(
+            &context,
+            &mut app,
+            vec![pointer_button(start + motion, button, false)],
+        );
+
+        ToolDrag {
+            transform: app.viewport_transform,
+            window_moved: app.window_level.current() != window,
+            cursor: output.platform_output.cursor_icon,
+            measured: !measurement_handles(&paint_viewer(&context, &mut app, None)).is_empty(),
+        }
+    }
+
+    /// Right-drag zooms and middle-drag pans, with their cursors, whichever
+    /// tool the left button uses, and neither moves the window nor measures.
+    #[test]
+    fn right_and_middle_drags_do_not_depend_on_the_selected_tool() {
+        let zoom_motion = egui::vec2(0.0, std::f32::consts::LN_2 / VIEWER_ZOOM_DRAG_SENSITIVITY);
+        let right_drag_by_window_level = drag_with_tool(
+            "right-drag-reference",
+            ViewerTool::WindowLevel,
+            egui::PointerButton::Secondary,
+            zoom_motion,
+        );
+        assert_approximately_equal(right_drag_by_window_level.transform.zoom, 2.0);
+
+        for tool in ViewerTool::ALL {
+            let right_drag = drag_with_tool(
+                "right-drag",
+                tool,
+                egui::PointerButton::Secondary,
+                zoom_motion,
+            );
+            assert_eq!(
+                right_drag.transform, right_drag_by_window_level.transform,
+                "{tool:?}"
+            );
+            assert!(!right_drag.window_moved, "{tool:?}");
+            assert!(!right_drag.measured, "{tool:?}");
+            assert_eq!(right_drag.cursor, egui::CursorIcon::ResizeVertical);
+
+            let middle_drag = drag_with_tool(
+                "middle-drag",
+                tool,
+                egui::PointerButton::Middle,
+                egui::vec2(30.0, 20.0),
+            );
+            assert_eq!(
+                middle_drag.transform,
+                ViewportTransform {
+                    pan: egui::vec2(30.0, 20.0),
+                    ..Default::default()
+                },
+                "{tool:?}"
+            );
+            assert!(!middle_drag.window_moved, "{tool:?}");
+            assert!(!middle_drag.measured, "{tool:?}");
+            assert_eq!(middle_drag.cursor, egui::CursorIcon::Grabbing);
+        }
+    }
+
+    /// A left-drag shows the cursor of the tool it uses.
+    #[test]
+    fn a_left_drag_shows_the_cursor_of_the_selected_tool() {
+        for (tool, cursor) in [
+            (ViewerTool::WindowLevel, egui::CursorIcon::Default),
+            (ViewerTool::Pan, egui::CursorIcon::Grabbing),
+            (ViewerTool::Zoom, egui::CursorIcon::ResizeVertical),
+            (ViewerTool::Length, egui::CursorIcon::Crosshair),
+            (ViewerTool::Angle, egui::CursorIcon::Crosshair),
+        ] {
+            let left_drag = drag_with_tool(
+                "left-drag-cursor",
+                tool,
+                egui::PointerButton::Primary,
+                egui::vec2(0.0, 30.0),
+            );
+            assert_eq!(left_drag.cursor, cursor, "{tool:?}");
+        }
+    }
+
+    /// Hovering the image shows the selected tool's cursor, and leaving the
+    /// viewer restores the default one.
+    #[test]
+    fn hovering_the_image_shows_the_cursor_of_the_selected_tool() {
+        for (tool, cursor) in [
+            (ViewerTool::WindowLevel, egui::CursorIcon::Default),
+            (ViewerTool::Pan, egui::CursorIcon::Grab),
+            (ViewerTool::Zoom, egui::CursorIcon::ResizeVertical),
+            (ViewerTool::Length, egui::CursorIcon::Crosshair),
+            (ViewerTool::Angle, egui::CursorIcon::Crosshair),
+        ] {
+            let context = egui::Context::default();
+            let mut app = app_showing_image(&context, "hover-cursor", [4, 4], &[]);
+            app.viewer_tool = tool;
+
+            let over_image = vec![egui::Event::PointerMoved(egui::pos2(250.0, 150.0))];
+            show_viewer(&context, &mut app, over_image.clone());
+            let output = show_viewer(&context, &mut app, over_image);
+            assert_eq!(output.platform_output.cursor_icon, cursor, "{tool:?}");
+
+            let outside = vec![egui::Event::PointerMoved(egui::pos2(300.0, 500.0))];
+            let output = show_viewer(&context, &mut app, outside);
+            assert_eq!(
+                output.platform_output.cursor_icon,
+                egui::CursorIcon::Default,
+                "{tool:?}"
+            );
+        }
+    }
+
+    /// A left double-click resets the view under every tool.
+    #[test]
+    fn a_double_click_resets_the_view_under_every_tool() {
+        for tool in ViewerTool::ALL {
+            let context = egui::Context::default();
+            let mut app = app_showing_image(&context, "double-click", [4, 4], &[]);
+            app.viewer_tool = tool;
+            app.viewport_transform = ViewportTransform {
+                zoom: 2.0,
+                pan: egui::vec2(30.0, 20.0),
+                ..Default::default()
+            };
+            let pos = egui::pos2(250.0, 150.0);
+
+            show_viewer(&context, &mut app, vec![egui::Event::PointerMoved(pos)]);
+            for _ in 0..2 {
+                let press = pointer_button(pos, egui::PointerButton::Primary, true);
+                show_viewer(&context, &mut app, vec![press]);
+                let release = pointer_button(pos, egui::PointerButton::Primary, false);
+                show_viewer(&context, &mut app, vec![release]);
+            }
+
+            assert_eq!(
+                app.viewport_transform,
+                ViewportTransform::default(),
+                "{tool:?}"
+            );
+        }
+    }
+
+    /// Where the measurement handles were painted, in painting order.
+    fn measurement_handles(shapes: &[egui::Shape]) -> Vec<egui::Pos2> {
+        shapes
+            .iter()
+            .filter_map(|shape| match shape {
+                egui::Shape::Circle(circle) if circle.fill == MEASUREMENT_COLOR => {
+                    Some(circle.center)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The width of each measurement line painted.
+    fn measurement_line_widths(shapes: &[egui::Shape]) -> Vec<f32> {
+        shapes
+            .iter()
+            .filter_map(|shape| match shape {
+                egui::Shape::Path(path)
+                    if path.stroke.color == egui::epaint::ColorMode::Solid(MEASUREMENT_COLOR) =>
+                {
+                    Some(path.stroke.width)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Where each text equal to `label` was painted: under its shadow first.
+    fn label_rects(shapes: &[egui::Shape], label: &str) -> Vec<egui::Rect> {
+        shapes
+            .iter()
+            .filter_map(|shape| match shape {
+                egui::Shape::Text(text) if text.galley.text() == label => {
+                    Some(text.galley.rect.translate(text.pos.to_vec2()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The screen point at `fraction` of the painted image's width and height.
+    fn on_screen(image_rect: egui::Rect, [u, v]: [f32; 2]) -> egui::Pos2 {
+        image_rect.min + egui::vec2(u, v) * image_rect.size()
+    }
+
+    fn assert_near(actual: egui::Pos2, expected: egui::Pos2) {
+        assert!(
+            actual.distance(expected) < 0.01,
+            "expected {expected:?}, got {actual:?}"
+        );
+    }
+
+    /// Presses `button` at `from`, moves to `to` and releases it there.
+    fn drag_between(
+        context: &egui::Context,
+        app: &mut crate::app::DicronApp,
+        button: egui::PointerButton,
+        from: egui::Pos2,
+        to: egui::Pos2,
+    ) {
+        let press = pointer_button(from, button, true);
+        show_viewer(context, app, vec![egui::Event::PointerMoved(from), press]);
+        show_viewer(context, app, vec![egui::Event::PointerMoved(to)]);
+        show_viewer(context, app, vec![pointer_button(to, button, false)]);
+    }
+
+    fn click_at(context: &egui::Context, app: &mut crate::app::DicronApp, pos: egui::Pos2) {
+        let press = pointer_button(pos, egui::PointerButton::Primary, true);
+        show_viewer(context, app, vec![egui::Event::PointerMoved(pos), press]);
+        let release = pointer_button(pos, egui::PointerButton::Primary, false);
+        show_viewer(context, app, vec![release]);
+    }
+
+    /// The finished measurements of the frame on screen.
+    fn shown_measurements(app: &crate::app::DicronApp) -> Vec<Measurement> {
+        let frame = app.current_frame_key.as_ref().unwrap();
+        app.measurements
+            .by_frame
+            .get(frame)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// A left-drag with Length keeps one measurement in the frame's pixels,
+    /// labelled in millimetres by the spacing of each direction. Zoom, pan,
+    /// flips and quarter turns move its painted ends with the image, while
+    /// its line and label keep their size on screen.
+    #[test]
+    fn a_length_drag_is_kept_in_image_pixels_and_follows_the_view() {
+        let context = egui::Context::default();
+        // Pixels 0.5 mm tall and 0.25 mm wide, shown twice as tall as wide.
+        let mut app = app_showing_image(
+            &context,
+            "length",
+            [40, 20],
+            &[(tags::PIXEL_SPACING, VR::DS, "0.5\\0.25")],
+        );
+        app.viewer_tool = ViewerTool::Length;
+        let (image_rect, _) = painted_image(&paint_viewer(&context, &mut app, None));
+        // Pixels (10, 5) and (30, 15): 20 columns across and 10 rows down,
+        // 5 mm each way.
+        let (start, end) = ([10.0 / 40.0, 5.0 / 20.0], [30.0 / 40.0, 15.0 / 20.0]);
+
+        drag_between(
+            &context,
+            &mut app,
+            egui::PointerButton::Primary,
+            on_screen(image_rect, start),
+            on_screen(image_rect, end),
+        );
+
+        let [Measurement::Length([stored_start, stored_end])] = shown_measurements(&app)[..] else {
+            panic!("{:?}", shown_measurements(&app));
+        };
+        assert_near(stored_start, egui::pos2(10.0, 5.0));
+        assert_near(stored_end, egui::pos2(30.0, 15.0));
+
+        type Displayed = fn([f32; 2]) -> [f32; 2];
+        let unturned: Displayed = |point| point;
+        let mut label_size = None;
+        for (transform, displayed) in [
+            (ViewportTransform::default(), unturned),
+            (
+                ViewportTransform {
+                    zoom: 2.0,
+                    pan: egui::vec2(30.0, -20.0),
+                    ..Default::default()
+                },
+                unturned,
+            ),
+            (
+                ViewportTransform {
+                    flip_horizontal: true,
+                    ..Default::default()
+                },
+                |[u, v]| [1.0 - u, v],
+            ),
+            (
+                ViewportTransform {
+                    flip_vertical: true,
+                    ..Default::default()
+                },
+                |[u, v]| [u, 1.0 - v],
+            ),
+            // Clockwise: the left edge turns to the top.
+            (
+                ViewportTransform {
+                    rotation_quarters: 1,
+                    ..Default::default()
+                },
+                |[u, v]| [1.0 - v, u],
+            ),
+            // A horizontal flip after a quarter turn mirrors the image across
+            // its diagonal.
+            (
+                ViewportTransform {
+                    zoom: 1.5,
+                    flip_horizontal: true,
+                    rotation_quarters: 1,
+                    ..Default::default()
+                },
+                |[u, v]| [v, u],
+            ),
+        ] {
+            app.viewport_transform = transform;
+            let shapes = paint_viewer(&context, &mut app, None);
+            let (image_rect, _) = painted_image(&shapes);
+            let handles = measurement_handles(&shapes);
+
+            assert_eq!(handles.len(), 2, "{transform:?}");
+            assert_near(handles[0], on_screen(image_rect, displayed(start)));
+            assert_near(handles[1], on_screen(image_rect, displayed(end)));
+            assert_eq!(measurement_line_widths(&shapes), [1.5], "{transform:?}");
+            let labels = label_rects(&shapes, "7.1 mm");
+            assert!(!labels.is_empty(), "{transform:?}");
+            let size = labels[0].size();
+            assert_eq!(*label_size.get_or_insert(size), size, "{transform:?}");
+        }
+    }
+
+    /// Measurements start on the image: a drag from beside it measures
+    /// nothing, and one dragged past its edge ends at the edge.
+    #[test]
+    fn a_length_starts_on_the_image_and_ends_at_its_edge() {
+        let context = egui::Context::default();
+        // Wide enough to leave room above and below it.
+        let mut app = app_showing_image(&context, "length-edge", [40, 20], &[]);
+        app.viewer_tool = ViewerTool::Length;
+        let (image_rect, _) = painted_image(&paint_viewer(&context, &mut app, None));
+
+        let above = egui::pos2(image_rect.center().x, image_rect.top() - 10.0);
+        drag_between(
+            &context,
+            &mut app,
+            egui::PointerButton::Primary,
+            above,
+            image_rect.center(),
+        );
+        assert!(measurement_handles(&paint_viewer(&context, &mut app, None)).is_empty());
+
+        drag_between(
+            &context,
+            &mut app,
+            egui::PointerButton::Primary,
+            on_screen(image_rect, [0.5, 0.5]),
+            egui::pos2(image_rect.right() + 5.0, image_rect.center().y),
+        );
+        let shapes = paint_viewer(&context, &mut app, None);
+        assert_near(
+            measurement_handles(&shapes)[1],
+            on_screen(image_rect, [1.0, 0.5]),
+        );
+        // From column 20 to the right edge of column 39, without a spacing.
+        assert!(!label_rects(&shapes, "20.0 px").is_empty());
+    }
+
+    /// A label that would run past the viewer's edge is moved inside it.
+    #[test]
+    fn a_label_at_the_viewer_edge_stays_inside_it() {
+        let context = egui::Context::default();
+        // As wide as the viewer, so its right edge is the viewer's.
+        let mut app = app_showing_image(&context, "label-edge", [40, 10], &[]);
+        app.viewer_tool = ViewerTool::Length;
+        let (image_rect, _) = painted_image(&paint_viewer(&context, &mut app, None));
+
+        drag_between(
+            &context,
+            &mut app,
+            egui::PointerButton::Primary,
+            on_screen(image_rect, [0.5, 0.5]),
+            on_screen(image_rect, [0.999, 0.5]),
+        );
+
+        let shapes = paint_viewer(&context, &mut app, None);
+        let labels = label_rects(&shapes, "20.0 px");
+        assert!(!labels.is_empty());
+        for label in labels {
+            assert!(
+                label.right() <= image_rect.right(),
+                "{label:?} {image_rect:?}"
+            );
+        }
+    }
+
+    /// With Angle, the first two clicks place an arm's end and the vertex,
+    /// and the next point follows the pointer, labelled with the angle it
+    /// would make, until the third click finishes it.
+    #[test]
+    fn three_clicks_measure_an_angle_and_its_next_point_follows_the_pointer() {
+        let context = egui::Context::default();
+        let mut app = app_showing_image(&context, "angle", [40, 40], &[]);
+        app.viewer_tool = ViewerTool::Angle;
+        let (image_rect, _) = painted_image(&paint_viewer(&context, &mut app, None));
+        let at = |x: f32, y: f32| on_screen(image_rect, [x / 40.0, y / 40.0]);
+        let angle_labels = |shapes: &[egui::Shape]| {
+            painted_texts(shapes)
+                .into_iter()
+                .filter(|text| text.ends_with('°'))
+                .collect::<Vec<_>>()
+        };
+
+        click_at(&context, &mut app, at(30.0, 20.0));
+        let shapes = paint_viewer(&context, &mut app, Some(at(30.0, 30.0)));
+        assert_eq!(measurement_handles(&shapes).len(), 2);
+        assert_near(measurement_handles(&shapes)[1], at(30.0, 30.0));
+        assert!(angle_labels(&shapes).is_empty());
+
+        click_at(&context, &mut app, at(20.0, 20.0));
+        let shapes = paint_viewer(&context, &mut app, Some(at(30.0, 30.0)));
+        assert_near(measurement_handles(&shapes)[2], at(30.0, 30.0));
+        assert!(angle_labels(&shapes).contains(&"45.0°".to_owned()));
+        let shapes = paint_viewer(&context, &mut app, Some(at(10.0, 20.0)));
+        assert_near(measurement_handles(&shapes)[2], at(10.0, 20.0));
+        assert!(angle_labels(&shapes).contains(&"180.0°".to_owned()));
+        assert!(shown_measurements(&app).is_empty());
+
+        click_at(&context, &mut app, at(20.0, 10.0));
+        let [Measurement::Angle(points)] = shown_measurements(&app)[..] else {
+            panic!("{:?}", shown_measurements(&app));
+        };
+        for (point, expected) in points
+            .into_iter()
+            .zip([(30.0, 20.0), (20.0, 20.0), (20.0, 10.0)])
+        {
+            assert_near(point, egui::pos2(expected.0, expected.1));
+        }
+        // Finished, it no longer follows the pointer.
+        let shapes = paint_viewer(&context, &mut app, Some(at(10.0, 30.0)));
+        let handles = measurement_handles(&shapes);
+        assert_eq!(handles.len(), 3);
+        for (handle, (x, y)) in handles
+            .into_iter()
+            .zip([(30.0, 20.0), (20.0, 20.0), (20.0, 10.0)])
+        {
+            assert_near(handle, at(x, y));
+        }
+        assert_eq!(angle_labels(&shapes)[0], "90.0°");
+    }
+
+    /// A double-click with Angle resets the view and places one point, not
+    /// two on top of each other.
+    #[test]
+    fn a_double_click_places_one_angle_point() {
+        let context = egui::Context::default();
+        let mut app = app_showing_image(&context, "angle-double-click", [40, 40], &[]);
+        app.viewer_tool = ViewerTool::Angle;
+        let (image_rect, _) = painted_image(&paint_viewer(&context, &mut app, None));
+        let at = |x: f32, y: f32| on_screen(image_rect, [x / 40.0, y / 40.0]);
+
+        click_at(&context, &mut app, at(10.0, 20.0));
+        click_at(&context, &mut app, at(10.0, 20.0));
+        click_at(&context, &mut app, at(20.0, 20.0));
+        click_at(&context, &mut app, at(20.0, 10.0));
+
+        let shapes = paint_viewer(&context, &mut app, None);
+        assert_eq!(measurement_handles(&shapes).len(), 3);
+        assert!(!label_rects(&shapes, "90.0°").is_empty());
     }
 
     #[test]

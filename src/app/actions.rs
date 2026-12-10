@@ -1158,7 +1158,10 @@ impl DicronApp {
 
         match rendered {
             Ok(pixels) => {
-                self.loaded_image = Some(ViewerImage::upload(context, texture_name(&path), pixels));
+                // The frame on screen is drawn again, into its own texture.
+                if let Some(image) = &mut self.loaded_image {
+                    image.replace(context, pixels);
+                }
                 self.error_message = None;
             }
             Err(error) => {
@@ -1883,6 +1886,7 @@ impl DicronApp {
         self.window_level.clear_for_new_document();
         self.viewport_transform = Default::default();
         self.viewport_zoom_anchor = None;
+        self.measurements = Default::default();
         self.edit_windowing_dialog.open = false;
         self.metadata.clear();
         self.dicom_index = None;

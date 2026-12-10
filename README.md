@@ -58,7 +58,11 @@ Viewer controls:
 - **0–9**: apply the corresponding entry in the **Preset** menu. `0` restores
   the DICOM window and `1` fits the current image's full value range.
 
-Use **Edit WL** to enter an exact window level and width.
+Use **Edit WL** to enter an exact window level and width. In the **Tools** row, choose **W/L**,
+**Pan**, or **Zoom** to set what a left-drag does. Select **Length** and drag between two points,
+or select **Angle** and click three points with the vertex second. Lengths use millimetres when
+the image has usable Pixel Spacing and pixels otherwise. Measurements stay with each frame
+until you open another file or folder.
 
 3D views:
 

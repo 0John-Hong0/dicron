@@ -133,6 +133,27 @@ pub(super) fn transformed_image_uv(
     }
 }
 
+/// Where a source texture coordinate is displayed: the inverse of
+/// `transformed_image_uv`.
+pub(super) fn displayed_image_uv(u: f32, v: f32, transform: ViewportTransform) -> (f32, f32) {
+    let (mut u, mut v) = match transform.rotation_quarters % 4 {
+        0 => (u, v),
+        1 => (1.0 - v, u),
+        2 => (1.0 - u, 1.0 - v),
+        3 => (v, 1.0 - u),
+        _ => unreachable!(),
+    };
+
+    if transform.flip_horizontal {
+        u = 1.0 - u;
+    }
+    if transform.flip_vertical {
+        v = 1.0 - v;
+    }
+
+    (u, v)
+}
+
 /// Paint monospace overlay text anchored at `position`, truncating each line to
 /// `max_width` and dropping lines that do not fit inside `max_height`.
 pub(super) fn paint_overlay_text(
@@ -183,7 +204,12 @@ pub(super) fn paint_overlay_text(
         let line_position = egui::pos2(position.x, block_top + line_index as f32 * line_step);
         let line_rect = line_anchor.anchor_size(line_position, galley.size());
 
-        paint_overlay_galley(painter, line_rect.min, galley);
+        paint_overlay_galley(
+            painter,
+            line_rect.min,
+            galley,
+            egui::Color32::from_white_alpha(220),
+        );
     }
 }
 
@@ -245,9 +271,14 @@ fn truncated_overlay_line(characters: &[char], prefix_length: usize) -> String {
         .collect()
 }
 
-/// Paint an overlay galley in white over a dark shadow, so it stays readable on
-/// any image content.
-fn paint_overlay_galley(painter: &egui::Painter, position: egui::Pos2, galley: Arc<egui::Galley>) {
+/// Paint an overlay galley in `color` over a dark shadow, so it stays readable
+/// on any image content.
+pub(super) fn paint_overlay_galley(
+    painter: &egui::Painter,
+    position: egui::Pos2,
+    galley: Arc<egui::Galley>,
+    color: egui::Color32,
+) {
     let paint_passes = overlay_galley_paint_passes(painter);
 
     for _ in 0..paint_passes {
@@ -259,11 +290,7 @@ fn paint_overlay_galley(painter: &egui::Painter, position: egui::Pos2, galley: A
     }
 
     for _ in 0..paint_passes {
-        painter.galley_with_override_text_color(
-            position,
-            galley.clone(),
-            egui::Color32::from_white_alpha(220),
-        );
+        painter.galley_with_override_text_color(position, galley.clone(), color);
     }
 }
 
@@ -286,7 +313,7 @@ fn overlay_galley_paint_passes(painter: &egui::Painter) -> usize {
 mod tests {
     use eframe::egui;
 
-    use super::{overlay_galley_paint_passes, transformed_image_uv};
+    use super::{displayed_image_uv, overlay_galley_paint_passes, transformed_image_uv};
     use crate::app::state::ViewportTransform;
 
     #[test]
@@ -315,5 +342,43 @@ mod tests {
             transformed_image_uv(0.25, 0.75, ViewportTransform::default()),
             (0.25, 0.75)
         );
+    }
+
+    /// A clockwise quarter turn shows the source's top-left corner at the top
+    /// right, and a source point shows where the displayed point reading it
+    /// is, under every flip and turn.
+    #[test]
+    fn displayed_image_uv_finds_where_a_source_point_is_shown() {
+        let turned = ViewportTransform {
+            rotation_quarters: 1,
+            ..Default::default()
+        };
+        assert_eq!(displayed_image_uv(0.0, 0.0, turned), (1.0, 0.0));
+        // A horizontal flip after a quarter turn mirrors across the diagonal.
+        let transposed = ViewportTransform {
+            flip_horizontal: true,
+            ..turned
+        };
+        assert_eq!(displayed_image_uv(0.25, 0.75, transposed), (0.75, 0.25));
+
+        for rotation_quarters in 0..4 {
+            for (flip_horizontal, flip_vertical) in
+                [(false, false), (true, false), (false, true), (true, true)]
+            {
+                let transform = ViewportTransform {
+                    flip_horizontal,
+                    flip_vertical,
+                    rotation_quarters,
+                    ..Default::default()
+                };
+                let (u, v) = displayed_image_uv(0.25, 0.875, transform);
+
+                assert_eq!(
+                    transformed_image_uv(u, v, transform),
+                    (0.25, 0.875),
+                    "{transform:?}"
+                );
+            }
+        }
     }
 }
