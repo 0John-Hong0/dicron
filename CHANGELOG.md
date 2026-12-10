@@ -25,6 +25,8 @@ This project uses semantic versioning while it remains practical for a small des
 - Display single- and multi-frame DICOM images encoded with JPEG XL Lossless, JPEG XL JPEG
   Recompression, or JPEG XL. Preserve the stored sample precision and reject frames whose
   dimensions, channel count, or bit depth disagree with the DICOM attributes.
+- Play MPEG-2, H.264, and HEVC DICOM videos using FFmpeg from PATH. The viewer lists video
+  frames and uses the video's frame rate for cine playback.
 
 ## [0.7.0] - 2026-11-11
 

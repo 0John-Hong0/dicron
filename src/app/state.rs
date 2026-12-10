@@ -20,6 +20,7 @@ use super::three_d_state::{
     GpuBudget, MprMode, MprQuality, MprState, SavedMprView, VolumeRenderState,
 };
 use super::ui::ViewerImage;
+use super::video_playback::VideoPlayback;
 use super::volume_job::{PreparedVolume, VolumeJobController, volume_is_at_target};
 
 pub(super) type SeriesKey = (usize, usize, usize);
@@ -648,6 +649,8 @@ pub(crate) struct DicronApp {
     pub(super) last_slice_by_series: HashMap<SeriesKey, usize>,
     pub(super) scan: ScanController,
     pub(super) frame_load: FrameLoadController,
+    /// The selected video, decoded by ffmpeg, if one is selected.
+    pub(super) video: VideoPlayback,
     pub(super) viewer_scroll_slice_remainder: f32,
     /// Whether a text field owned the keyboard when the last frame ended.
     /// egui releases a focused field as soon as Escape arrives, before the
@@ -705,6 +708,7 @@ impl Default for DicronApp {
             last_slice_by_series: HashMap::new(),
             scan: ScanController::default(),
             frame_load: FrameLoadController::default(),
+            video: VideoPlayback::default(),
             viewer_scroll_slice_remainder: 0.0,
             keyboard_owned_last_frame: false,
             viewport_transform: ViewportTransform::default(),

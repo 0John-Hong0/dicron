@@ -68,6 +68,9 @@ Use **Export** to copy the displayed 2D or 3D view or save it as PNG or JPEG. In
 **Copy image** or **Save image** to export the image independently of the viewer size, with its
 window/level, pixel proportions, overlay plane, and orientation applied.
 
+Dicron plays MPEG-2, H.264, and HEVC DICOM videos with its cine controls when FFmpeg is on the
+application's PATH. Install FFmpeg before launching Dicron to enable playback.
+
 3D views:
 
 Select a grayscale series, choose **3D** at the left of the viewer controls, and pick **MPR**, **MIP**, or

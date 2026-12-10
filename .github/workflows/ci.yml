@@ -57,6 +57,7 @@ jobs:
             cmake \
             clang \
             curl \
+            ffmpeg \
             libgtk-3-dev \
             libfontconfig1-dev \
             libfreetype6-dev \
@@ -80,4 +81,6 @@ jobs:
         run: cargo clippy --all-targets --all-features --locked -- -D warnings
 
       - name: Tests
+        env:
+          DICRON_TEST_REQUIRE_FFMPEG: "1"
         run: cargo test --all-features --locked
