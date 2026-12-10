@@ -83,6 +83,9 @@ package() {
   install -Dm644 "packaging/linux/dicron.desktop" \
     "${pkgdir}/usr/share/applications/dicron.desktop"
 
+  install -Dm644 "packaging/linux/com._0john_hong0.dicron.metainfo.xml" \
+    "${pkgdir}/usr/share/metainfo/com._0john_hong0.dicron.metainfo.xml"
+
   if [[ -f "assets/icon.png" ]]; then
     install -Dm644 "assets/icon.png" \
       "${pkgdir}/usr/share/icons/hicolor/256x256/apps/dicron.png"

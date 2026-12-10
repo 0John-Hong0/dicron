@@ -57,6 +57,7 @@ priority = "optional"
 assets = [
     ["target/release/dicron", "usr/bin/dicron", "755"],
     ["packaging/linux/dicron.desktop", "usr/share/applications/dicron.desktop", "644"],
+    ["packaging/linux/com._0john_hong0.dicron.metainfo.xml", "usr/share/metainfo/com._0john_hong0.dicron.metainfo.xml", "644"],
     ["assets/icon.png", "usr/share/icons/hicolor/256x256/apps/dicron.png", "644"],
     ["THIRD_PARTY_NOTICES.md", "usr/share/doc/dicron/THIRD_PARTY_NOTICES.md", "644"],
     ["assets/licenses/*", "usr/share/doc/dicron/licenses/", "644"],
