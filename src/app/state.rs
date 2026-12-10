@@ -327,9 +327,28 @@ impl Default for ViewportTransform {
     }
 }
 
+/// A side panel, and the rail beside the viewer that resizes it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ResizeSide {
+    Left,
+    Right,
+}
+
 pub(super) struct PanelLayout {
     pub(super) left: SidePanelLayout,
     pub(super) right: SidePanelLayout,
+    /// The side panel dragged over the viewer, collapsing it: that panel takes
+    /// the viewer's width, and its rail alone, as wide as the two rails were,
+    /// stands between the two panels.
+    pub(super) viewer_covered_by: Option<ResizeSide>,
+}
+
+impl PanelLayout {
+    /// Whether the viewer is collapsed, so that only the tags of a selected
+    /// file are read and nothing is decoded or shown.
+    pub(super) fn viewer_collapsed(&self) -> bool {
+        self.viewer_covered_by.is_some()
+    }
 }
 
 impl Default for PanelLayout {
@@ -337,6 +356,7 @@ impl Default for PanelLayout {
         Self {
             left: SidePanelLayout::expanded(450.0),
             right: SidePanelLayout::expanded(340.0),
+            viewer_covered_by: None,
         }
     }
 }
@@ -552,6 +572,10 @@ pub(crate) struct DicronApp {
     pub(super) selected_dicom_frame_index: u32,
     pub(super) selected_dicom_frame_count: u32,
     pub(super) loaded_image: Option<ViewerImage>,
+    /// Why the selected frame has no image, when its pixels cannot be
+    /// decoded or drawn: the viewer says this in the image's place, beside
+    /// its tags, with the technical detail on hover.
+    pub(super) undisplayable_frame: Option<crate::dicom::UndisplayableFrame>,
     /// Whether the frame on screen is grayscale. The 3D workspace
     /// reconstructs a volume from grayscale values, so only such a series
     /// opens it; colour frames still take a window, on each channel.
@@ -570,8 +594,8 @@ pub(crate) struct DicronApp {
     pub(super) scan: ScanController,
     pub(super) frame_load: FrameLoadController,
     pub(super) viewer_scroll_slice_remainder: f32,
-    /// Whether a widget owned the keyboard when the last frame ended. egui
-    /// releases a focused field as soon as Escape arrives, before the
+    /// Whether a text field owned the keyboard when the last frame ended.
+    /// egui releases a focused field as soon as Escape arrives, before the
     /// shortcuts are read, so that Escape is the field's and not a shortcut.
     pub(super) keyboard_owned_last_frame: bool,
     pub(super) viewport_transform: ViewportTransform,
@@ -583,6 +607,9 @@ pub(crate) struct DicronApp {
     pub(super) panel_layout: PanelLayout,
     // Bumped when the preference changes so CollapsingHeaders get fresh ids.
     pub(super) tree_view_generation: u64,
+    /// What the DICOM tree's search field filters by. Not saved; cleared when another file or
+    /// folder is opened.
+    pub(super) tree_filter_text: String,
     pub(super) settings: AppSettings,
     /// Paths given at launch, opened on the first frame: only then does egui
     /// know the GPU's texture limit that the uploaded image must fit.
@@ -603,6 +630,7 @@ impl Default for DicronApp {
             selected_dicom_frame_index: 0,
             selected_dicom_frame_count: 1,
             loaded_image: None,
+            undisplayable_frame: None,
             loaded_frame_grayscale: false,
             decoded_cache: DecodedCache::default(),
             series_thumbnails: SeriesThumbnailCache::default(),
@@ -625,6 +653,7 @@ impl Default for DicronApp {
             three_d: ThreeDState::default(),
             panel_layout: PanelLayout::default(),
             tree_view_generation: 0,
+            tree_filter_text: String::new(),
             settings,
             startup_paths: Vec::new(),
         }

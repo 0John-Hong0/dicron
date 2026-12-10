@@ -9,14 +9,17 @@ use crate::theme;
 
 const INSTANCE_ROW_HEIGHT: f32 = 20.0;
 
+/// Shows one row per slice, or with `shown_slices` only the slices at those indices, in order.
 pub(super) fn show_series_slices(
     ui: &mut egui::Ui,
     slices: &[SliceItem],
+    shown_slices: Option<&[usize]>,
     (patient_index, study_index, series_index): SeriesKey,
     selected_selection: Option<SliceSelection>,
     clicked_selection: &mut Option<SliceSelection>,
 ) {
-    if slices.is_empty() {
+    let row_count = shown_slices.map_or(slices.len(), <[usize]>::len);
+    if row_count == 0 {
         return;
     }
 
@@ -25,21 +28,19 @@ pub(super) fn show_series_slices(
     // area, and therefore a second scrollbar, inside the tree.
     let row_gap = ui.spacing().item_spacing.y;
     let row_stride = INSTANCE_ROW_HEIGHT + row_gap;
-    let list_height = row_stride * slices.len() as f32 - row_gap;
+    let list_height = row_stride * row_count as f32 - row_gap;
     let (_, list_rect) = ui.allocate_space(egui::vec2(ui.available_width(), list_height));
     let window = row_window(
         list_rect.top(),
         row_stride,
-        slices.len(),
+        row_count,
         ui.clip_rect().y_range(),
     );
 
-    for slice_index in window.rows.clone() {
+    for row in window.rows.clone() {
+        let slice_index = shown_slices.map_or(row, |shown_slices| shown_slices[row]);
         let row_rect = egui::Rect::from_min_size(
-            egui::pos2(
-                list_rect.left(),
-                list_rect.top() + slice_index as f32 * row_stride,
-            ),
+            egui::pos2(list_rect.left(), list_rect.top() + row as f32 * row_stride),
             egui::vec2(list_rect.width(), INSTANCE_ROW_HEIGHT),
         );
         let current_selection =
@@ -47,7 +48,7 @@ pub(super) fn show_series_slices(
 
         show_slice_row(
             ui,
-            window.slot(slice_index),
+            window.slot(row),
             row_rect,
             &slices[slice_index],
             current_selection,
@@ -259,7 +260,14 @@ mod tests {
                     .vertical_scroll_offset(scroll_offset)
                     .show(ui, |ui| {
                         let mut clicked_selection = None;
-                        show_series_slices(ui, &slices, (0, 0, 0), None, &mut clicked_selection);
+                        show_series_slices(
+                            ui,
+                            &slices,
+                            None,
+                            (0, 0, 0),
+                            None,
+                            &mut clicked_selection,
+                        );
                     });
             })
         };

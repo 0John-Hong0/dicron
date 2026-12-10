@@ -1,7 +1,5 @@
 //! Collapsible hierarchy rows and sticky headers for the DICOM tree.
 
-use std::hash::Hash;
-
 use eframe::egui;
 
 use crate::theme;
@@ -34,31 +32,58 @@ impl TreeNodeLevel {
     }
 }
 
+/// Whether a tree node shows its body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum NodeOpen {
+    /// Open or closed as the user left it, starting at `default_open`; a click toggles it.
+    Stored { default_open: bool },
+    /// Open because the tree filter found a match inside. Clicks do nothing and the stored state
+    /// is left alone, so the node is back as the user left it once the filter is cleared.
+    Forced,
+}
+
+/// Shows a collapsible node whose state is stored under `id`. The id must not depend on how
+/// the enclosing nodes are drawn, so that a node keeps its state while a parent is forced open.
 pub(super) fn show_tree_node(
     ui: &mut egui::Ui,
-    id_salt: impl Hash,
+    id: egui::Id,
     label: &str,
-    default_open: bool,
+    open: NodeOpen,
     level: TreeNodeLevel,
     sticky_candidates: &mut Vec<StickyHeaderCandidate>,
     add_body: impl FnOnce(&mut egui::Ui, &mut Vec<StickyHeaderCandidate>),
 ) {
-    let id = ui.make_persistent_id(id_salt);
-    let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
-        ui.ctx(),
-        id,
-        default_open,
-    );
-    let openness = state.openness(ui.ctx());
-    let header_response = show_tree_node_row(ui, label, level, openness);
+    let (header_response, body, openness) = match open {
+        NodeOpen::Stored { default_open } => {
+            let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
+                ui.ctx(),
+                id,
+                default_open,
+            );
+            let openness = state.openness(ui.ctx());
+            let header_response =
+                show_tree_node_row(ui, label, level, openness, egui::Sense::click());
 
-    if header_response.clicked() {
-        state.toggle(ui);
-    }
+            if header_response.clicked() {
+                state.toggle(ui);
+            }
 
-    let Some(body) = state.show_body_indented(&header_response, ui, |ui| {
-        add_body(ui, sticky_candidates);
-    }) else {
+            let body = state.show_body_indented(&header_response, ui, |ui| {
+                add_body(ui, sticky_candidates);
+            });
+            (header_response, body, openness)
+        }
+        NodeOpen::Forced => {
+            let header_response = show_tree_node_row(ui, label, level, 1.0, egui::Sense::hover());
+            let body = ui.indent(id, |ui| {
+                ui.expand_to_include_x(header_response.rect.right());
+                add_body(ui, sticky_candidates);
+            });
+            (header_response, Some(body), 1.0)
+        }
+    };
+
+    let Some(body) = body else {
         return;
     };
 
@@ -71,6 +96,7 @@ pub(super) fn show_tree_node(
         sticky_candidates.push(StickyHeaderCandidate {
             level,
             node_id: id,
+            collapsible: open != NodeOpen::Forced,
             label: label.to_owned(),
             openness,
             header_rect,
@@ -84,9 +110,10 @@ fn show_tree_node_row(
     label: &str,
     level: TreeNodeLevel,
     openness: f32,
+    sense: egui::Sense,
 ) -> egui::Response {
     let row_size = egui::vec2(ui.available_width(), level.row_height());
-    let (row_rect, response) = ui.allocate_exact_size(row_size, egui::Sense::click());
+    let (row_rect, response) = ui.allocate_exact_size(row_size, sense);
 
     paint_tree_node_row(ui, row_rect, response, label, level, openness)
 }
@@ -147,6 +174,8 @@ pub(super) struct StickyHeaderCandidate {
     level: TreeNodeLevel,
     /// Collapsing-state id of the node, so the sticky copy can collapse it.
     node_id: egui::Id,
+    /// False while the tree filter holds the node open.
+    collapsible: bool,
     label: String,
     openness: f32,
     header_rect: egui::Rect,
@@ -234,7 +263,12 @@ pub(super) fn show_sticky_headers(
 
         // One widget per level, whose content is whatever node is pinned there this frame.
         let id = ui.id().with(("sticky_tree_header", level_index));
-        let response = ui.interact(*rect, id, egui::Sense::click());
+        let sense = if candidate.collapsible {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        };
+        let response = ui.interact(*rect, id, sense);
         let response = paint_tree_node_row(
             &mut ui,
             *rect,
@@ -321,6 +355,7 @@ mod tests {
         StickyHeaderCandidate {
             level,
             node_id: egui::Id::new((level, header_top.to_bits())),
+            collapsible: true,
             label: String::new(),
             openness: 1.0,
             header_rect: egui::Rect::from_min_size(
@@ -412,6 +447,52 @@ mod tests {
             stack_tops(&sticky_header_stack(100.0, &leaving)),
             vec![(TreeNodeLevel::Patient, 84.0, 110.0)]
         );
+    }
+
+    #[test]
+    fn a_sticky_header_collapses_its_node_unless_the_filter_holds_it_open() {
+        for collapsible in [true, false] {
+            let context = egui::Context::default();
+            let mut patient = candidate(TreeNodeLevel::Patient, 40.0, 900.0);
+            patient.collapsible = collapsible;
+            let viewport =
+                egui::Rect::from_min_max(egui::pos2(0.0, 100.0), egui::pos2(200.0, 400.0));
+            // Inside the pinned patient header at 100..126.
+            let position = egui::pos2(100.0, 110.0);
+            let button = |pressed| egui::Event::PointerButton {
+                pos: position,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let mut collapse = None;
+
+            // egui finds what is under the pointer among the widgets of the previous frame.
+            for events in [
+                Vec::new(),
+                vec![egui::Event::PointerMoved(position), button(true)],
+                vec![button(false)],
+            ] {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(200.0, 400.0),
+                    )),
+                    events,
+                    ..Default::default()
+                };
+                let _ = context.run_ui(input, |ui| {
+                    collapse = show_sticky_headers(ui, viewport, std::slice::from_ref(&patient))
+                        .map(|collapse| collapse.node_id);
+                });
+            }
+
+            assert_eq!(
+                collapse,
+                collapsible.then_some(patient.node_id),
+                "collapsible {collapsible}"
+            );
+        }
     }
 
     #[test]

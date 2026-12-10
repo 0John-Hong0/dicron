@@ -27,8 +27,9 @@ use crate::app::volume_job::{
 #[cfg(test)]
 use crate::dicom::build_for_file;
 use crate::dicom::{
-    DicomWindow, SeriesVolume, SliceItem, TextEncoding, Volume, VolumeAxis,
-    build_for_file_with_encoding, load_dicom_frame_with_encoding, render_frame,
+    DecodedFrame, DicomWindow, SeriesVolume, SliceItem, TextEncoding, UndisplayableFrame, Volume,
+    VolumeAxis, build_for_file_with_encoding, read_dicom_file_with_encoding,
+    read_dicom_tags_with_encoding, render_frame,
 };
 
 impl DicronApp {
@@ -260,6 +261,15 @@ impl DicronApp {
                 .by_series
                 .insert(selection.series_key(), window_level);
         }
+        if self.panel_layout.viewer_collapsed() {
+            // Only the tags are read, which is quick enough to wait for.
+            if self.load_dicom_path(context, slice.path, slice.frame_index, Some(selection))
+                && let Some(state) = reopen_view_state
+            {
+                self.viewport_transform = state.viewport_transform;
+            }
+            return;
+        }
         self.start_frame_load(context, slice, selection, reopen_view_state);
     }
 
@@ -428,13 +438,14 @@ impl DicronApp {
     }
 
     pub(in crate::app) fn handle_keyboard_shortcuts(&mut self, context: &egui::Context) {
-        // Anything that owns the keyboard - a modal, a focused widget, or one
-        // that Escape has just released - keeps both the shortcuts and Escape
-        // for itself.
+        // Anything that owns the keyboard - a modal, a text field being edited,
+        // or one that Escape has just released - keeps both the shortcuts and
+        // Escape for itself. A focused button, where Tab leaves the focus, has
+        // no use for these keys.
         if self.edit_windowing_dialog.open
             || self.about_dialog.open
             || self.three_d.low_resolution_prompt.is_some()
-            || context.egui_wants_keyboard_input()
+            || context.text_edit_focused()
             || self.keyboard_owned_last_frame
         {
             return;
@@ -459,13 +470,13 @@ impl DicronApp {
             return;
         }
 
-        let preset_shortcuts_enabled = self.window_level.is_available();
+        // A collapsed viewer keeps the image it showed, but nothing redraws it.
+        let preset_shortcuts_enabled =
+            self.window_level.is_available() && !self.panel_layout.viewer_collapsed();
         let grayscale = self.loaded_frame_grayscale;
-        let (slice_keys, window_preset) = context.input_mut(|input_state| {
-            (
-                consume_slice_keys(input_state),
-                consume_window_preset_keys(input_state, preset_shortcuts_enabled, grayscale),
-            )
+        let slice_keys = take_slice_keys(context);
+        let window_preset = context.input_mut(|input_state| {
+            consume_window_preset_keys(input_state, preset_shortcuts_enabled, grayscale)
         });
 
         if let Some(window_preset) = window_preset {
@@ -513,7 +524,7 @@ impl DicronApp {
             return;
         }
 
-        let slice_keys = context.input_mut(consume_slice_keys);
+        let slice_keys = take_slice_keys(context);
 
         if slice_keys == SliceKeys::default() || !self.workspace_shows_selection() {
             return;
@@ -646,6 +657,19 @@ struct SliceKeys {
     slice_delta: isize,
     jump_to_start: bool,
     jump_to_end: bool,
+}
+
+/// Consumes the slice keys. egui would also move a focused button's focus
+/// along the arrows, on to a field that would then keep the keys; they step
+/// the image instead, so the focus stays where it is.
+fn take_slice_keys(context: &egui::Context) -> SliceKeys {
+    let slice_keys = context.input_mut(consume_slice_keys);
+
+    if slice_keys != SliceKeys::default() {
+        context.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+    }
+
+    slice_keys
 }
 
 fn consume_slice_keys(input_state: &mut egui::InputState) -> SliceKeys {
@@ -908,27 +932,60 @@ pub(in crate::app) struct PreparedFrame {
     value_range: (f64, f64),
     window_level_available: bool,
     grayscale: bool,
-    metadata: crate::dicom::DicomMetadata,
 }
 
-/// Render a loaded frame and recalculate a saved Full Dynamic preset.
-pub(in crate::app) fn prepare_frame(
+/// What the viewer shows for a selected frame: its image, or why it has none.
+pub(in crate::app) enum FrameView {
+    Image(PreparedFrame, ViewerImage),
+    Undisplayable(UndisplayableFrame),
+    /// Nothing: the viewer is collapsed, so only the frame's tags were read.
+    NotDecoded,
+}
+
+impl FrameView {
+    /// A frame that was decoded but could not be drawn, told apart and said
+    /// as a frame that could not be decoded is.
+    pub(in crate::app) fn render_failed(error: &anyhow::Error) -> Self {
+        Self::Undisplayable(UndisplayableFrame::from_error(error))
+    }
+}
+
+/// What the viewer shows for a frame that was read: its image, drawn with the
+/// series' saved window, or why it has none.
+fn frame_view(
+    context: &egui::Context,
     entry: &DecodedCacheEntry,
     saved_windows: Option<SeriesWindows>,
+) -> FrameView {
+    match &entry.frame {
+        Ok(frame) => match prepare_frame(frame, saved_windows) {
+            Ok((prepared, pixels)) => FrameView::Image(
+                prepared,
+                ViewerImage::upload(context, texture_name(&entry.path), pixels),
+            ),
+            Err(error) => FrameView::render_failed(&error),
+        },
+        Err(reason) => FrameView::Undisplayable(reason.clone()),
+    }
+}
+
+/// Render a decoded frame and recalculate a saved Full Dynamic preset.
+pub(in crate::app) fn prepare_frame(
+    frame: &DecodedFrame,
+    saved_windows: Option<SeriesWindows>,
 ) -> anyhow::Result<(PreparedFrame, crate::dicom::DisplayPixels)> {
-    let (default_center, default_width) = entry.frame.default_center_width();
+    let (default_center, default_width) = frame.default_center_width();
     // The series keeps a window for its grayscale frames and one for its
     // colour frames; a frame that takes no window takes neither.
     let saved_window_level = saved_windows
-        .and_then(|windows| windows.window_for(entry.frame.is_grayscale()))
-        .filter(|_| entry.frame.window_level_available());
+        .and_then(|windows| windows.window_for(frame.is_grayscale()))
+        .filter(|_| frame.window_level_available());
     let window_customized = saved_window_level.is_some();
     let mut saved_window = saved_window_level.map(|saved| saved.window);
     if saved_window_level.is_some_and(|saved| saved.preset == Some(WindowPreset::FullDynamic))
-        && entry.frame.window_level_available()
+        && frame.window_level_available()
     {
-        let range = entry
-            .frame
+        let range = frame
             .full_dynamic_window()
             .ok_or_else(|| anyhow::anyhow!("Full Dynamic requires a finite pixel value range"))?;
         saved_window = Some(WindowLevel {
@@ -939,7 +996,7 @@ pub(in crate::app) fn prepare_frame(
     let center = saved_window.map_or(default_center, |window| window.center);
     let width = saved_window.map_or(default_width, |window| window.width);
     let effective_window = window_customized.then_some(DicomWindow { center, width });
-    let pixels = render_frame(&entry.frame, effective_window)?;
+    let pixels = render_frame(frame, effective_window)?;
     let prepared = PreparedFrame {
         default_window: WindowLevel {
             center: default_center,
@@ -948,11 +1005,10 @@ pub(in crate::app) fn prepare_frame(
         current_window: WindowLevel { center, width },
         window_customized,
         active_window_preset: saved_window_level.and_then(|saved| saved.preset),
-        frame_count: entry.frame.frame_count,
-        value_range: entry.frame.value_range,
-        window_level_available: entry.frame.window_level_available(),
-        grayscale: entry.frame.is_grayscale(),
-        metadata: entry.metadata.clone(),
+        frame_count: frame.frame_count,
+        value_range: frame.value_range,
+        window_level_available: frame.window_level_available(),
+        grayscale: frame.is_grayscale(),
     };
     Ok((prepared, pixels))
 }
@@ -968,56 +1024,69 @@ impl DicronApp {
         // A direct slice selection replaces any pending initial/reopened image.
         self.frame_load.clear();
 
-        if self.decoded_cache.get(&dicom_path, frame_index).is_none() {
-            match load_dicom_frame_with_encoding(&dicom_path, frame_index, self.text_encoding) {
-                Ok(loaded) => self.decoded_cache.insert(DecodedCacheEntry {
-                    path: dicom_path.clone(),
-                    frame_index,
-                    frame: loaded.frame,
-                    metadata: loaded.metadata,
-                }),
+        if self.panel_layout.viewer_collapsed() {
+            return match read_dicom_tags_with_encoding(&dicom_path, self.text_encoding) {
+                Ok(metadata) => {
+                    self.metadata.replace(metadata);
+                    self.display_frame(
+                        dicom_path,
+                        frame_index,
+                        target_selection,
+                        FrameView::NotDecoded,
+                    );
+                    true
+                }
+                Err(error) => {
+                    self.error_message = Some(format!("Failed to open DICOM: {error:#}"));
+                    false
+                }
+            };
+        }
+
+        let saved_window_level = self.window_level_for_selection(target_selection);
+        let (view, metadata) = if let Some(entry) = self.decoded_cache.get(&dicom_path, frame_index)
+        {
+            (
+                frame_view(context, entry, saved_window_level),
+                entry.metadata.clone(),
+            )
+        } else {
+            // The tags, then the pixels, from one read of the file.
+            match read_dicom_file_with_encoding(&dicom_path, self.text_encoding) {
+                Ok(file) => {
+                    let entry = DecodedCacheEntry {
+                        path: dicom_path.clone(),
+                        frame_index,
+                        frame: file.decode_frame(frame_index),
+                        metadata: file.metadata,
+                    };
+                    let shown = (
+                        frame_view(context, &entry, saved_window_level),
+                        entry.metadata.clone(),
+                    );
+                    self.decoded_cache.insert(entry);
+                    shown
+                }
                 Err(error) => {
                     self.error_message = Some(format!("Failed to open DICOM: {error:#}"));
                     return false;
                 }
             }
-        }
-
-        let saved_window_level = self.window_level_for_selection(target_selection);
-        let prepared = {
-            let Some(entry) = self.decoded_cache.get(&dicom_path, frame_index) else {
-                self.error_message = Some("Failed to retrieve decoded DICOM frame.".to_owned());
-                return false;
-            };
-            prepare_frame(entry, saved_window_level)
         };
 
-        let (prepared, pixels) = match prepared {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                self.error_message = Some(format!("Failed to render DICOM: {error:#}"));
-                return false;
-            }
-        };
-
-        let loaded_image = ViewerImage::upload(context, texture_name(&dicom_path), pixels);
-        self.display_prepared_frame(
-            dicom_path,
-            frame_index,
-            target_selection,
-            prepared,
-            loaded_image,
-        );
+        self.metadata.replace(metadata);
+        self.display_frame(dicom_path, frame_index, target_selection, view);
         true
     }
 
-    pub(in crate::app) fn display_prepared_frame(
+    /// Make the frame the selection and show it: its image, or why it has
+    /// none. Its tags are shown apart, as soon as they are read.
+    pub(in crate::app) fn display_frame(
         &mut self,
         dicom_path: PathBuf,
         frame_index: u32,
         target_selection: Option<SliceSelection>,
-        prepared: PreparedFrame,
-        loaded_image: ViewerImage,
+        view: FrameView,
     ) {
         let should_fit_viewport = target_selection.is_some_and(|target| {
             self.selected_slice
@@ -1032,25 +1101,40 @@ impl DicronApp {
             self.last_slice_by_series
                 .insert(selection.series_key(), selection.slice_index);
         }
-        // Set before saving below, which saves the window of this frame's kind.
-        self.loaded_frame_grayscale = prepared.grayscale;
-        self.window_level.apply_loaded_frame(
-            prepared.default_window,
-            prepared.current_window,
-            prepared.value_range,
-            prepared.window_customized,
-            prepared.window_level_available,
-            prepared.active_window_preset,
-        );
-        if prepared.active_window_preset == Some(WindowPreset::FullDynamic)
-            && prepared.window_level_available
-        {
-            self.save_current_series_window_level();
+        match view {
+            FrameView::Image(prepared, loaded_image) => {
+                // Set before saving below, which saves the window of this frame's kind.
+                self.loaded_frame_grayscale = prepared.grayscale;
+                self.window_level.apply_loaded_frame(
+                    prepared.default_window,
+                    prepared.current_window,
+                    prepared.value_range,
+                    prepared.window_customized,
+                    prepared.window_level_available,
+                    prepared.active_window_preset,
+                );
+                if prepared.active_window_preset == Some(WindowPreset::FullDynamic)
+                    && prepared.window_level_available
+                {
+                    self.save_current_series_window_level();
+                }
+                self.selected_dicom_frame_count = prepared.frame_count;
+                self.loaded_image = Some(loaded_image);
+                self.undisplayable_frame = None;
+            }
+            FrameView::Undisplayable(_) | FrameView::NotDecoded => {
+                // No pixels to window, reconstruct in 3D, or step through.
+                self.loaded_frame_grayscale = false;
+                self.window_level.available = false;
+                self.selected_dicom_frame_count = 1;
+                self.loaded_image = None;
+                self.undisplayable_frame = match view {
+                    FrameView::Undisplayable(reason) => Some(reason),
+                    _ => None,
+                };
+            }
         }
         self.selected_dicom_frame_index = frame_index;
-        self.selected_dicom_frame_count = prepared.frame_count;
-        self.loaded_image = Some(loaded_image);
-        self.metadata.replace(prepared.metadata);
         self.current_frame_key = Some((dicom_path.clone(), frame_index));
         self.selected_dicom_path = Some(dicom_path);
         self.error_message = None;
@@ -1062,10 +1146,14 @@ impl DicronApp {
         };
         let effective_window = self.effective_window();
         let rendered = {
-            let Some(entry) = self.decoded_cache.get(&path, frame_index) else {
+            let Some(Ok(frame)) = self
+                .decoded_cache
+                .get(&path, frame_index)
+                .map(|entry| &entry.frame)
+            else {
                 return;
             };
-            render_frame(&entry.frame, effective_window)
+            render_frame(frame, effective_window)
         };
 
         match rendered {
@@ -1754,11 +1842,11 @@ impl DicronApp {
         }
 
         if let Some((path, frame_index)) = &self.current_frame_key
-            && let Some(entry) = self.decoded_cache.peek(path, *frame_index)
-            && let Some(window) = entry
-                .frame
-                .default_window
-                .or_else(|| entry.frame.full_dynamic_window())
+            && let Some(Ok(frame)) = self
+                .decoded_cache
+                .peek(path, *frame_index)
+                .map(|entry| &entry.frame)
+            && let Some(window) = frame.default_window.or_else(|| frame.full_dynamic_window())
         {
             return WindowLevel {
                 center: window.center,
@@ -1787,6 +1875,7 @@ impl DicronApp {
         self.frame_load.clear();
         self.selected_dicom_path = None;
         self.loaded_image = None;
+        self.undisplayable_frame = None;
         self.loaded_frame_grayscale = false;
         self.decoded_cache.clear();
         self.series_thumbnails.clear();
@@ -1797,9 +1886,44 @@ impl DicronApp {
         self.edit_windowing_dialog.open = false;
         self.metadata.clear();
         self.dicom_index = None;
+        self.tree_filter_text.clear();
         self.clear_three_d_state();
         self.last_slice_by_series.clear();
         self.clear_selected_indices();
+    }
+}
+
+impl DicronApp {
+    /// The viewer has been collapsed: nothing plays on or is prepared for it.
+    /// The 3D views close with it and keep their workspace for when 3D is
+    /// opened again, and a 3D view still being prepared is abandoned.
+    pub(in crate::app) fn stop_viewer_work(&mut self) {
+        self.stop_autoplay();
+        self.leave_three_d();
+    }
+
+    /// The viewer has been restored: a frame selected while it was collapsed,
+    /// of which only the tags were read, is decoded and shown. A frame the
+    /// viewer showed before it was collapsed is shown as it was.
+    pub(in crate::app) fn decode_frame_selected_while_collapsed(
+        &mut self,
+        context: &egui::Context,
+    ) {
+        // A selected frame without an image or a reason for having none is
+        // one whose pixels were not read.
+        if self.loaded_image.is_some() || self.undisplayable_frame.is_some() {
+            return;
+        }
+        let Some(path) = self.selected_dicom_path.clone() else {
+            return;
+        };
+
+        self.load_dicom_path(
+            context,
+            path,
+            self.selected_dicom_frame_index,
+            self.selected_slice,
+        );
     }
 }
 
@@ -1812,12 +1936,8 @@ impl DicronApp {
     pub(in crate::app) fn index_in_memory_series(&mut self, series_count: usize) {
         use crate::dicom::{DicomIndex, PatientGroup, StudyGroup};
 
-        let series = |series_index: usize| crate::dicom::SeriesGroup {
-            display_name: format!("series {series_index}"),
-            series_description: None,
-            series_number: None,
-            modality: None,
-            slices: (0..2)
+        let series = |series_index: usize| {
+            let slices: Vec<SliceItem> = (0..2)
                 .map(|slice_index| SliceItem {
                     path: PathBuf::from(format!("in-memory-{series_index}-{slice_index}.dcm")),
                     display_name: String::new(),
@@ -1826,16 +1946,30 @@ impl DicronApp {
                     instance_creation_time: None,
                     sort_position: Some(f64::from(slice_index)),
                 })
-                .collect(),
+                .collect();
+            crate::dicom::SeriesGroup {
+                display_name: format!("series {series_index}"),
+                series_description: None,
+                series_number: None,
+                modality: None,
+                search_text: String::new(),
+                slice_file_names: slices
+                    .iter()
+                    .map(|slice| slice.path.display().to_string())
+                    .collect(),
+                slices,
+            }
         };
 
         self.dicom_index = Some(DicomIndex {
             patients: vec![PatientGroup {
                 display_name: String::new(),
+                search_text: String::new(),
                 studies: vec![StudyGroup {
                     display_name: String::new(),
                     study_date: None,
                     study_time: None,
+                    search_text: String::new(),
                     series_groups: (0..series_count).map(series).collect(),
                 }],
             }],
@@ -2029,10 +2163,10 @@ mod playback_tests {
 }
 
 #[cfg(test)]
-mod loading_tests {
+pub(in crate::app) mod loading_tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use dicom_core::{DataElement, PrimitiveValue, VR};
+    use dicom_core::{DataElement, PrimitiveValue, VR, value::PixelFragmentSequence};
     use dicom_dictionary_std::{tags, uids};
     use dicom_encoding::text::TextCodec;
     use dicom_object::{FileDicomObject, FileMetaTableBuilder};
@@ -2043,7 +2177,7 @@ mod loading_tests {
 
     /// A temporary file path whose file, if any, is removed when the guard is
     /// dropped, so a failing assertion leaves nothing behind.
-    pub(super) struct TemporaryFile(PathBuf);
+    pub(in crate::app) struct TemporaryFile(PathBuf);
 
     impl std::ops::Deref for TemporaryFile {
         type Target = PathBuf;
@@ -2059,7 +2193,7 @@ mod loading_tests {
         }
     }
 
-    pub(super) fn temporary_file(label: &str) -> TemporaryFile {
+    pub(in crate::app) fn temporary_file(label: &str) -> TemporaryFile {
         let sequence = NEXT_TEMP_FILE.fetch_add(1, Ordering::Relaxed);
         TemporaryFile(std::env::temp_dir().join(format!(
             "dicron-actions-{label}-{}-{sequence}.dcm",
@@ -2067,8 +2201,62 @@ mod loading_tests {
         )))
     }
 
-    pub(super) fn write_single_pixel_dicom(path: &std::path::Path) {
+    pub(in crate::app) fn write_single_pixel_dicom(path: &std::path::Path) {
         write_single_pixel_dicom_with_window(path, None);
+    }
+
+    /// The one-pixel image stored in `transfer_syntax` and named
+    /// `patient_name`, declaring 90 frames in one fragment of no decodable
+    /// data, as a recorded video does.
+    pub(in crate::app) fn write_undecodable_dicom(
+        path: &std::path::Path,
+        transfer_syntax: &str,
+        patient_name: &str,
+    ) {
+        write_single_pixel_dicom(path);
+        let mut object = dicom_object::open_file(path).unwrap();
+        object.update_meta(|meta| meta.transfer_syntax = transfer_syntax.to_owned());
+        object.put_element(DataElement::new(
+            tags::PATIENT_NAME,
+            VR::PN,
+            PrimitiveValue::from(patient_name),
+        ));
+        object.put_element(DataElement::new(
+            tags::NUMBER_OF_FRAMES,
+            VR::IS,
+            PrimitiveValue::from("90"),
+        ));
+        object.put_element(DataElement::new(
+            tags::PIXEL_DATA,
+            VR::OB,
+            PixelFragmentSequence::new_fragments(vec![vec![0_u8; 16]]),
+        ));
+        object.write_to_file(path).unwrap();
+    }
+
+    /// The Patient Name among the tags the panel shows.
+    pub(in crate::app) fn shown_patient_name(app: &DicronApp) -> Option<&str> {
+        app.metadata
+            .all_items
+            .iter()
+            .find(|item| item.tag == "(0010,0010)")
+            .map(|item| item.value.as_str())
+    }
+
+    pub(in crate::app) const H264_MESSAGE: &str =
+        "H.264 video can't be displayed. Dicron shows its tags only.";
+
+    pub(in crate::app) const DAMAGED_MESSAGE: &str =
+        "This image seems to be damaged, so it can't be displayed.";
+
+    /// What the viewer says in place of the selected frame's image.
+    pub(in crate::app) fn shown_reason(app: &DicronApp) -> Option<String> {
+        app.undisplayable_frame.as_ref().map(ToString::to_string)
+    }
+
+    /// The error behind it, which the viewer shows on hover.
+    pub(in crate::app) fn shown_detail(app: &DicronApp) -> Option<&str> {
+        app.undisplayable_frame.as_ref()?.detail()
     }
 
     /// A one-pixel image holding 128 that states `window`, center then width.
@@ -2411,15 +2599,9 @@ mod loading_tests {
             ),
         ));
         object.write_to_file(&*path).unwrap();
-        let loaded = load_dicom_frame_with_encoding(&path, 0, TextEncoding::DicomDefault).unwrap();
-        let entry = DecodedCacheEntry {
-            path: path.to_path_buf(),
-            frame_index: 0,
-            frame: loaded.frame,
-            metadata: loaded.metadata,
-        };
+        let frame = crate::dicom::load_dicom_frame(&path, 0).unwrap().frame;
 
-        let (prepared, opened) = prepare_frame(&entry, None).unwrap();
+        let (prepared, opened) = prepare_frame(&frame, None).unwrap();
         let expected = WindowLevel {
             center: 0.0,
             width: 2000.0,
@@ -2427,13 +2609,13 @@ mod loading_tests {
         assert_eq!(prepared.default_window, expected);
         assert_eq!(prepared.current_window, expected);
         assert!(!prepared.window_customized);
-        let full_dynamic = entry.frame.full_dynamic_window().unwrap();
+        let full_dynamic = frame.full_dynamic_window().unwrap();
         assert_eq!((full_dynamic.center, full_dynamic.width), (0.0, 2000.0));
         let opened_greys: Vec<u8> = opened.rgba.chunks_exact(4).map(|pixel| pixel[0]).collect();
         assert_eq!(opened_greys, [0, 128, 192, 255]);
 
         let (_, at_default) = prepare_frame(
-            &entry,
+            &frame,
             Some(SeriesWindows::grayscale(SavedWindowLevel {
                 window: prepared.default_window,
                 preset: None,
@@ -2718,6 +2900,375 @@ mod loading_tests {
             crate::app::state::ViewportTransform::default()
         );
     }
+
+    /// A series of a decodable slice and a recorded video.
+    pub(in crate::app) fn app_with_video_slice(
+        label: &str,
+    ) -> (DicronApp, TemporaryFile, TemporaryFile) {
+        let video = temporary_file(&format!("{label}-video"));
+        write_undecodable_dicom(&video, uids::MPEG4HP41, "Video^Patient");
+        let (app, image) = app_with_slice_after_an_image(label, &video);
+        (app, image, video)
+    }
+
+    /// Selecting a file whose pixels cannot be decoded selects it and shows
+    /// its tags, says why it has no image, and leaves nothing to window or
+    /// reconstruct. The next image that decodes shows as before, and coming
+    /// back to the file does not need to read it again.
+    #[test]
+    fn an_undecodable_slice_shows_its_tags_and_why_it_has_no_image() {
+        let context = egui::Context::default();
+        let (mut app, _image, video) = app_with_video_slice("undecodable");
+        assert!(app.load_slice_by_indices(&context, 0, 0, 0, 0));
+        assert!(app.window_level.is_available());
+        assert!(app.series_supports_three_d());
+
+        assert!(app.load_slice_by_indices(&context, 0, 0, 0, 1));
+
+        assert_eq!(app.selected_slice, Some(SliceSelection::new(0, 0, 0, 1)));
+        assert_eq!(app.selected_dicom_path.as_deref(), Some(video.as_path()));
+        assert_eq!(shown_patient_name(&app), Some("Video^Patient"));
+        assert_eq!(shown_reason(&app).as_deref(), Some(H264_MESSAGE));
+        assert!(app.loaded_image.is_none());
+        assert!(!app.window_level.is_available());
+        assert!(!app.series_supports_three_d());
+        assert_eq!(app.error_message, None);
+
+        std::fs::remove_file(&*video).unwrap();
+        assert!(app.load_slice_by_indices(&context, 0, 0, 0, 0));
+        assert!(app.loaded_image.is_some());
+        assert_eq!(app.undisplayable_frame, None);
+        assert_ne!(shown_patient_name(&app), Some("Video^Patient"));
+        assert!(app.window_level.is_available());
+
+        assert!(app.load_slice_by_indices(&context, 0, 0, 0, 1));
+        assert_eq!(shown_reason(&app).as_deref(), Some(H264_MESSAGE));
+        assert_eq!(shown_patient_name(&app), Some("Video^Patient"));
+        assert_eq!(app.error_message, None);
+    }
+
+    /// Names the image at `path` `patient_name`.
+    fn name_patient(path: &std::path::Path, patient_name: &str) {
+        let mut object = dicom_object::open_file(path).unwrap();
+        object.put_element(DataElement::new(
+            tags::PATIENT_NAME,
+            VR::PN,
+            PrimitiveValue::from(patient_name),
+        ));
+        object.write_to_file(path).unwrap();
+    }
+
+    /// Makes the Pixel Data of the one-pixel image at `path` declare 1000
+    /// bytes, as in a file cut short while it is copied, and returns the
+    /// file as it was.
+    pub(in crate::app) fn cut_pixel_data_short(path: &std::path::Path) -> Vec<u8> {
+        let complete = std::fs::read(path).unwrap();
+        let mut bytes = complete.clone();
+        let pixel_data_header = [0xE0, 0x7F, 0x10, 0x00, b'O', b'B', 0, 0];
+        let length_offset = bytes
+            .windows(pixel_data_header.len())
+            .position(|window| window == pixel_data_header)
+            .unwrap()
+            + pixel_data_header.len();
+        bytes[length_offset..length_offset + 4].copy_from_slice(&1000_u32.to_le_bytes());
+        std::fs::write(path, &bytes).unwrap();
+        complete
+    }
+
+    pub(in crate::app) const HSV_MESSAGE: &str = "Dicron can't display this kind of image (HSV).";
+
+    /// A one-pixel image in the retired HSV colour model, named
+    /// `patient_name`: it decodes, but cannot be drawn.
+    pub(in crate::app) fn write_undrawable_dicom(path: &std::path::Path, patient_name: &str) {
+        write_single_pixel(path, "HSV", vec![10, 20, 30], None);
+        name_patient(path, patient_name);
+    }
+
+    /// A series of a decodable slice and the file at `path`, read as the scan
+    /// reads it.
+    fn app_with_slice_after_an_image(
+        label: &str,
+        path: &std::path::Path,
+    ) -> (DicronApp, TemporaryFile) {
+        let image = temporary_file(&format!("{label}-image"));
+        write_single_pixel_dicom(&image);
+        let mut index = build_for_file(&image).unwrap();
+        let mut slices = build_for_file(path).unwrap().patients[0].studies[0].series_groups[0]
+            .slices
+            .clone();
+        index.patients[0].studies[0].series_groups[0]
+            .slices
+            .append(&mut slices);
+        let app = DicronApp {
+            dicom_index: Some(index),
+            ..Default::default()
+        };
+        (app, image)
+    }
+
+    /// A file whose pixel data runs past the end of the file is selected with
+    /// the tags before its pixel data, and the reason it has no image, rather
+    /// than failing to open.
+    #[test]
+    fn a_slice_whose_pixel_data_runs_past_the_file_end_shows_its_tags() {
+        let path = temporary_file("pixel-data-past-the-end");
+        write_single_pixel_dicom(&path);
+        name_patient(&path, "Truncated^Patient");
+        cut_pixel_data_short(&path);
+        let context = egui::Context::default();
+        let mut app = DicronApp {
+            dicom_index: Some(build_for_file(&path).unwrap()),
+            ..Default::default()
+        };
+
+        assert!(app.load_slice_by_indices(&context, 0, 0, 0, 0));
+
+        assert_eq!(app.error_message, None);
+        assert_eq!(app.selected_dicom_path.as_deref(), Some(path.as_path()));
+        assert_eq!(shown_patient_name(&app), Some("Truncated^Patient"));
+        assert!(app.loaded_image.is_none());
+        assert_eq!(shown_reason(&app).as_deref(), Some(DAMAGED_MESSAGE));
+        let detail = shown_detail(&app).unwrap();
+        assert!(
+            detail.starts_with("DICOM element (7FE0,0010) declares 1000 bytes"),
+            "{detail}"
+        );
+    }
+
+    /// A file that could not be read whole, perhaps still being copied, is
+    /// read again when it is selected again: once complete, its image shows.
+    #[test]
+    fn a_file_completed_after_a_failed_read_shows_its_image_when_selected_again() {
+        let path = temporary_file("completed-later");
+        write_single_pixel_dicom(&path);
+        let complete = cut_pixel_data_short(&path);
+        let (mut app, _image) = app_with_slice_after_an_image("completed-later", &path);
+        let context = egui::Context::default();
+        assert!(app.load_slice_by_indices(&context, 0, 0, 0, 0));
+        assert!(app.load_slice_by_indices(&context, 0, 0, 0, 1));
+        assert!(app.undisplayable_frame.is_some());
+
+        std::fs::write(&*path, complete).unwrap();
+        assert!(app.load_slice_by_indices(&context, 0, 0, 0, 0));
+        assert!(app.load_slice_by_indices(&context, 0, 0, 0, 1));
+
+        assert_eq!(app.undisplayable_frame, None);
+        assert!(app.loaded_image.is_some());
+        assert_eq!(app.error_message, None);
+    }
+
+    /// A file that decodes but cannot be drawn is selected with its own tags
+    /// and says why it has no image, as one that cannot be decoded does,
+    /// rather than keeping the previous image and its tags under an error.
+    #[test]
+    fn a_slice_that_decodes_but_cannot_be_drawn_shows_its_tags_and_why() {
+        let path = temporary_file("undrawable");
+        write_undrawable_dicom(&path, "Hsv^Patient");
+        let (mut app, _image) = app_with_slice_after_an_image("undrawable", &path);
+        let context = egui::Context::default();
+        assert!(app.load_slice_by_indices(&context, 0, 0, 0, 0));
+
+        assert!(app.load_slice_by_indices(&context, 0, 0, 0, 1));
+
+        assert_eq!(app.error_message, None);
+        assert_eq!(app.selected_slice, Some(SliceSelection::new(0, 0, 0, 1)));
+        assert_eq!(app.selected_dicom_path.as_deref(), Some(path.as_path()));
+        assert_eq!(shown_patient_name(&app), Some("Hsv^Patient"));
+        assert!(app.loaded_image.is_none());
+        assert!(!app.window_level.is_available());
+        assert_eq!(shown_reason(&app).as_deref(), Some(HSV_MESSAGE));
+        let detail = shown_detail(&app).unwrap();
+        assert!(detail.contains("HSV images of 3 samples"), "{detail}");
+    }
+
+    /// Autoplay over a multi-frame file none of whose frames can be decoded
+    /// steps through its frames once per interval, each saying why it has no
+    /// image: it does not try a frame again on every pass, nor stop with an
+    /// error, and each frame's file is read once.
+    #[test]
+    fn autoplay_steps_through_a_file_whose_frames_cannot_be_decoded() {
+        let path = temporary_file("autoplay-jpeg-xl");
+        write_undecodable_dicom(&path, uids::JPEGXL_LOSSLESS, "Jpeg^Xl");
+        let mut object = dicom_object::open_file(&*path).unwrap();
+        object.put_element(DataElement::new(
+            tags::NUMBER_OF_FRAMES,
+            VR::IS,
+            PrimitiveValue::from("3"),
+        ));
+        object.put_element(DataElement::new(
+            tags::PIXEL_DATA,
+            VR::OB,
+            PixelFragmentSequence::new_fragments(vec![vec![0_u8; 16]; 3]),
+        ));
+        object.write_to_file(&*path).unwrap();
+        let context = egui::Context::default();
+        let mut app = DicronApp {
+            dicom_index: Some(build_for_file(&path).unwrap()),
+            ..Default::default()
+        };
+        assert!(app.load_slice_by_indices(&context, 0, 0, 0, 0));
+        assert_eq!(app.current_slice_count(), Some(3));
+
+        app.start_autoplay();
+        app.handle_autoplay(&context);
+        assert_eq!(
+            app.current_slice_index(),
+            Some(0),
+            "stepped within an interval"
+        );
+
+        let mut shown = Vec::new();
+        for pass in 0..6 {
+            if pass == 3 {
+                // The second time round, every frame is answered from memory.
+                std::fs::remove_file(&*path).unwrap();
+            }
+            app.playback.last_tick = Some(Instant::now() - Duration::from_secs(1));
+            app.handle_autoplay(&context);
+            shown.push(app.current_slice_index());
+            assert_eq!(
+                shown_reason(&app).as_deref(),
+                Some("JPEG XL images can't be displayed yet.")
+            );
+            assert_eq!(app.error_message, None);
+            assert!(app.playback.enabled);
+        }
+        assert_eq!(shown, [1, 2, 0, 1, 2, 0].map(Some));
+    }
+
+    /// The viewer collapsed, as a drag of the tree's rail across it leaves it.
+    pub(in crate::app) fn collapse_viewer(app: &mut DicronApp) {
+        app.panel_layout.viewer_covered_by = Some(crate::app::state::ResizeSide::Left);
+        app.stop_viewer_work();
+    }
+
+    /// The viewer restored, as a drag of the rail back out leaves it.
+    fn restore_viewer(app: &mut DicronApp, context: &egui::Context) {
+        app.panel_layout.viewer_covered_by = None;
+        app.decode_frame_selected_while_collapsed(context);
+    }
+
+    /// While the viewer is collapsed, a selected slice shows its own tags,
+    /// but its pixels are not decoded and no image is drawn. Restored, the
+    /// viewer decodes and shows it, in the window kept for its series. An
+    /// image the viewer showed as it collapsed is shown again as it was.
+    #[test]
+    fn a_collapsed_viewer_shows_only_the_tags_of_a_selected_slice_until_restored() {
+        let first = temporary_file("collapsed-first");
+        let second = temporary_file("collapsed-second");
+        for (path, patient_name, instance_number) in
+            [(&first, "First^Slice", "1"), (&second, "Second^Slice", "2")]
+        {
+            write_single_pixel_dicom(path);
+            name_patient(path, patient_name);
+            let mut object = dicom_object::open_file(path.as_path()).unwrap();
+            object.put_element(DataElement::new(
+                tags::INSTANCE_NUMBER,
+                VR::IS,
+                PrimitiveValue::from(instance_number),
+            ));
+            object.write_to_file(path.as_path()).unwrap();
+        }
+        let mut index = build_for_file(&first).unwrap();
+        index.patients[0].studies[0].series_groups[0]
+            .slices
+            .push(SliceItem {
+                path: second.to_path_buf(),
+                display_name: "second".to_owned(),
+                frame_index: 0,
+                instance_number: Some(2),
+                instance_creation_time: None,
+                sort_position: None,
+            });
+        let context = egui::Context::default();
+        let mut app = DicronApp {
+            dicom_index: Some(index),
+            ..Default::default()
+        };
+        let shown_instance_number = |app: &DicronApp| {
+            app.metadata
+                .all_items
+                .iter()
+                .find(|item| item.tag == "(0020,0013)")
+                .map(|item| item.value.clone())
+        };
+        assert!(app.load_slice_by_indices(&context, 0, 0, 0, 0));
+        app.apply_window_preset(&context, WindowPreset::Lung);
+        let first_texture = app.loaded_image.as_ref().unwrap().texture.id();
+
+        collapse_viewer(&mut app);
+        restore_viewer(&mut app, &context);
+        assert_eq!(
+            app.loaded_image.as_ref().map(|image| image.texture.id()),
+            Some(first_texture)
+        );
+
+        collapse_viewer(&mut app);
+        assert!(app.load_slice_by_indices(&context, 0, 0, 0, 1));
+
+        assert_eq!(app.selected_slice, Some(SliceSelection::new(0, 0, 0, 1)));
+        assert_eq!(app.selected_dicom_path.as_deref(), Some(second.as_path()));
+        assert_eq!(shown_patient_name(&app), Some("Second^Slice"));
+        assert_eq!(shown_instance_number(&app).as_deref(), Some("2"));
+        assert!(app.decoded_cache.peek(&second, 0).is_none());
+        assert!(app.loaded_image.is_none());
+        assert_eq!(app.undisplayable_frame, None);
+        assert!(!app.frame_load.is_active());
+        assert!(!app.window_level.is_available());
+        assert_eq!(app.error_message, None);
+
+        restore_viewer(&mut app, &context);
+
+        assert!(app.decoded_cache.peek(&second, 0).is_some());
+        assert!(app.loaded_image.is_some());
+        assert_eq!(app.selected_slice, Some(SliceSelection::new(0, 0, 0, 1)));
+        assert_eq!(shown_patient_name(&app), Some("Second^Slice"));
+        assert_eq!(
+            app.window_level.current,
+            WindowPreset::Lung.fixed_window().unwrap()
+        );
+        assert_eq!(app.window_level.active_preset, Some(WindowPreset::Lung));
+        assert_eq!(app.error_message, None);
+    }
+
+    /// Autoplay steps onto a frame that cannot be shown and on past it, rather
+    /// than retrying it every tick; a video alone in its series is one item
+    /// and does not play.
+    #[test]
+    fn autoplay_passes_over_frames_that_cannot_be_shown() {
+        let context = egui::Context::default();
+        let (mut app, _image, video) = app_with_video_slice("autoplay-undecodable");
+        let last = temporary_file("autoplay-undecodable-last");
+        write_single_pixel_dicom(&last);
+        let mut last_slices = build_for_file(&last).unwrap().patients[0].studies[0].series_groups
+            [0]
+        .slices
+        .clone();
+        app.dicom_index.as_mut().unwrap().patients[0].studies[0].series_groups[0]
+            .slices
+            .append(&mut last_slices);
+        app.playback.loop_mode = PlaybackLoopMode::Loop;
+        assert!(app.load_slice_by_indices(&context, 0, 0, 0, 0));
+
+        app.advance_autoplay(&context, 3);
+        assert_eq!(app.current_slice_index(), Some(1));
+        assert_eq!(shown_reason(&app).as_deref(), Some(H264_MESSAGE));
+
+        app.advance_autoplay(&context, 3);
+        assert_eq!(app.current_slice_index(), Some(2));
+        assert!(app.loaded_image.is_some());
+        assert_eq!(app.error_message, None);
+
+        let mut alone = DicronApp {
+            dicom_index: Some(build_for_file(&video).unwrap()),
+            ..Default::default()
+        };
+        assert!(alone.load_slice_by_indices(&context, 0, 0, 0, 0));
+        alone.start_autoplay();
+        alone.handle_autoplay(&context);
+        assert_eq!(alone.current_slice_count(), Some(1));
+        assert!(!alone.playback.enabled);
+    }
 }
 
 #[cfg(test)]
@@ -2726,8 +3277,9 @@ mod three_d_tests {
     use crate::dicom::{SeriesVolume, Volume, VolumeAxis, VolumeGeometry};
 
     use super::loading_tests::{
-        TemporaryFile, temporary_file, write_single_pixel_dicom,
+        TemporaryFile, collapse_viewer, shown_reason, temporary_file, write_single_pixel_dicom,
         write_single_pixel_dicom_with_window, write_single_pixel_rgb_dicom,
+        write_undecodable_dicom,
     };
     use super::*;
 
@@ -2741,22 +3293,16 @@ mod three_d_tests {
         press_key_after(app, key, |_| {})
     }
 
-    /// `press_key`, with `setup` run on the frame's context first, as the
-    /// widgets drawn before the shortcuts are handled would.
+    /// `press_key`, with `setup` run on the frame's UI first, as the widgets
+    /// drawn before the shortcuts are handled would.
     fn press_key_after(
         app: &mut DicronApp,
         key: egui::Key,
-        setup: impl FnOnce(&egui::Context),
+        setup: impl FnOnce(&mut egui::Ui),
     ) -> usize {
         let context = egui::Context::default();
         let raw_input = egui::RawInput {
-            events: vec![egui::Event::Key {
-                key,
-                physical_key: None,
-                pressed: true,
-                repeat: false,
-                modifiers: egui::Modifiers::NONE,
-            }],
+            events: vec![key_press(key)],
             ..Default::default()
         };
         let mut remaining_events = 0;
@@ -2765,7 +3311,7 @@ mod three_d_tests {
 
         let _ = context.run_ui(raw_input, |ui| {
             if let Some(setup) = setup.take() {
-                setup(ui.ctx());
+                setup(ui);
             }
             app.handle_keyboard_shortcuts(ui.ctx());
             remaining_events = ui.input(|input_state| input_state.events.len());
@@ -2774,9 +3320,96 @@ mod three_d_tests {
         remaining_events
     }
 
+    fn key_press(key: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    /// Run one whole frame of the app, as eframe does, with `keys` pressed.
+    fn run_app_frame(
+        context: &egui::Context,
+        app: &mut DicronApp,
+        keys: &[egui::Key],
+    ) -> egui::FullOutput {
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1_200.0, 800.0),
+            )),
+            events: keys.iter().copied().map(key_press).collect(),
+            ..Default::default()
+        };
+
+        context.run_ui(raw_input, |ui| {
+            eframe::App::ui(app, ui, &mut eframe::Frame::_new_kittest());
+        })
+    }
+
+    /// Tab leaves the focus on the first toolbar button. The image keys
+    /// still step the slices and window the image, and the arrows keep the
+    /// focus on that button rather than walk it on to a field that would
+    /// then keep the keys.
+    #[test]
+    fn image_keys_work_after_tab_focuses_a_toolbar_button() {
+        let context = egui::Context::default();
+        let (mut app, _files) = app_with_three_series("tab-focus");
+        app.about_dialog.startup_check_pending = false;
+        select_series(&mut app, &context, 0);
+        let slice = |app: &DicronApp| app.selected_slice.unwrap().slice_index;
+        let focused = || context.memory(|memory| memory.focused());
+
+        run_app_frame(&context, &mut app, &[]);
+        let output = run_app_frame(&context, &mut app, &[egui::Key::Tab]);
+        let gained_focus: Vec<_> = output
+            .platform_output
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                egui::output::OutputEvent::FocusGained(info) => {
+                    Some((info.typ, info.label.as_deref()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            gained_focus,
+            [(egui::WidgetType::Button, Some("Open DICOM"))]
+        );
+        let button = focused();
+        assert!(button.is_some());
+
+        for (key, expected) in [
+            (egui::Key::ArrowDown, 1),
+            (egui::Key::ArrowUp, 0),
+            (egui::Key::ArrowRight, 1),
+            (egui::Key::ArrowLeft, 0),
+            (egui::Key::End, 1),
+            (egui::Key::Home, 0),
+            (egui::Key::PageDown, 1),
+            (egui::Key::PageUp, 0),
+        ] {
+            run_app_frame(&context, &mut app, &[key]);
+            assert_eq!(slice(&app), expected, "{key:?}");
+            assert_eq!(focused(), button, "{key:?}");
+        }
+
+        run_app_frame(&context, &mut app, &[egui::Key::Num3]);
+        assert_eq!(
+            app.window_level.current,
+            WindowPreset::Lung.fixed_window().unwrap()
+        );
+        assert_eq!(focused(), button);
+    }
+
     /// The 2D viewer steps slices and applies the preset digits, also with a
-    /// menu open, and leaves Escape alone while no 3D view is being prepared.
-    /// A modal dialog or a focused field keeps every key for itself.
+    /// menu open or a button focused, and leaves Escape alone while no 3D
+    /// view is being prepared. A modal dialog or a text field being edited
+    /// keeps every key for itself.
     #[test]
     fn two_d_keys_step_slices_and_apply_presets() {
         let context = egui::Context::default();
@@ -2798,8 +3431,8 @@ mod three_d_tests {
 
         assert_eq!(press_key(&mut app, egui::Key::Escape), 1);
 
-        let menu_open = |context: &egui::Context| {
-            egui::Popup::open_id(context, egui::Id::new("a menu"));
+        let menu_open = |ui: &mut egui::Ui| {
+            egui::Popup::open_id(ui.ctx(), egui::Id::new("a menu"));
         };
         assert_eq!(press_key_after(&mut app, egui::Key::Num3, menu_open), 0);
         assert_eq!(
@@ -2812,18 +3445,85 @@ mod three_d_tests {
         );
         assert_eq!(slice(&app), 1);
 
-        let field_focused = |context: &egui::Context| {
-            context.memory_mut(|memory| memory.request_focus(egui::Id::new("a field")));
+        // Tab leaves the focus on a button, which has no use for these keys.
+        let button_focused = |ui: &mut egui::Ui| ui.button("a button").request_focus();
+        assert_eq!(
+            press_key_after(&mut app, egui::Key::ArrowUp, button_focused),
+            0
+        );
+        assert_eq!(slice(&app), 0);
+        assert_eq!(
+            press_key_after(&mut app, egui::Key::Num6, button_focused),
+            0
+        );
+        assert_eq!(
+            app.window_level.current,
+            WindowPreset::Bone.fixed_window().unwrap()
+        );
+
+        let field_focused = |ui: &mut egui::Ui| {
+            ui.text_edit_singleline(&mut String::new()).request_focus();
         };
         assert_eq!(
-            press_key_after(&mut app, egui::Key::ArrowUp, field_focused),
+            press_key_after(&mut app, egui::Key::ArrowDown, field_focused),
             1
         );
-        assert_eq!(slice(&app), 1);
+        assert_eq!(slice(&app), 0);
 
         app.edit_windowing_dialog.open = true;
-        assert_eq!(press_key(&mut app, egui::Key::ArrowUp), 1);
-        assert_eq!(slice(&app), 1);
+        assert_eq!(press_key(&mut app, egui::Key::ArrowDown), 1);
+        assert_eq!(slice(&app), 0);
+    }
+
+    /// While the viewer is collapsed, the slice keys select slices by their
+    /// tags alone, and the preset digits leave the image it showed alone.
+    #[test]
+    fn keys_select_slices_by_their_tags_alone_while_the_viewer_is_collapsed() {
+        let context = egui::Context::default();
+        let (mut app, files) = app_with_three_series("collapsed-keys");
+        select_series(&mut app, &context, 0);
+        let window = app.window_level.current;
+        let texture = app.loaded_image.as_ref().unwrap().texture.id();
+        collapse_viewer(&mut app);
+
+        assert_eq!(press_key(&mut app, egui::Key::Num3), 1);
+        assert_eq!(app.window_level.current, window);
+        assert_eq!(
+            app.loaded_image.as_ref().map(|image| image.texture.id()),
+            Some(texture)
+        );
+
+        assert_eq!(press_key(&mut app, egui::Key::ArrowDown), 0);
+        assert_eq!(app.selected_slice, Some(SliceSelection::new(0, 0, 0, 1)));
+        assert_eq!(app.selected_dicom_path.as_deref(), Some(files[1].as_path()));
+        assert!(app.decoded_cache.peek(&files[1], 0).is_none());
+        assert!(app.loaded_image.is_none());
+    }
+
+    /// Collapsing the viewer closes the 3D views it shows, keeping their
+    /// workspace for when 3D opens again, stops autoplay, and abandons a 3D
+    /// view still being prepared.
+    #[test]
+    fn collapsing_the_viewer_leaves_three_d_and_stops_its_work() {
+        let context = egui::Context::default();
+        let mut app = app_in_mpr(1.0);
+        app.start_autoplay();
+
+        collapse_viewer(&mut app);
+
+        assert_eq!(app.three_d.view_mode, ViewMode::TwoD);
+        assert!(app.three_d.active.is_some());
+        assert!(!app.playback.enabled);
+
+        app.panel_layout.viewer_covered_by = None;
+        let (series_key, fingerprint) = app.select_in_memory_series(1);
+        app.start_volume_build(&context, series_key, fingerprint, ThreeDMode::Mpr);
+        assert!(app.three_d.job.request().is_some());
+
+        collapse_viewer(&mut app);
+
+        assert!(app.three_d.job.request().is_none());
+        assert_eq!(app.three_d.view_mode, ViewMode::TwoD);
     }
 
     /// The fingerprint of the selected series, which `app_in_mpr` opened.
@@ -3325,6 +4025,42 @@ mod three_d_tests {
             Some("Failed to prepare 3D: unreadable slice")
         );
         assert!(app.three_d.job.request().is_none());
+    }
+
+    /// A series whose files cannot be decoded cannot be reconstructed:
+    /// selected inside 3D it returns to 2D once, saying so, and no build is
+    /// started for it, then or on later frames.
+    #[test]
+    fn selecting_an_undecodable_series_inside_3d_returns_to_two_d_without_a_build() {
+        let context = egui::Context::default();
+        let (mut app, files) = app_with_three_series("undecodable-3d");
+        for path in &files[2..4] {
+            write_undecodable_dicom(path, dicom_dictionary_std::uids::HEVCMP51, "Video^Patient");
+        }
+        let first = select_series(&mut app, &context, 0);
+        app.activate_or_prompt(
+            prepared_volume(Some(1.0), 1.0),
+            first.0,
+            first.1,
+            ThreeDMode::Mpr,
+        );
+
+        select_series(&mut app, &context, 1);
+        assert_eq!(
+            shown_reason(&app).as_deref(),
+            Some("HEVC video can't be displayed. Dicron shows its tags only.")
+        );
+        app.ensure_volume_for_selection(&context);
+
+        assert_eq!(app.three_d.view_mode, ViewMode::TwoD);
+        assert_eq!(
+            app.error_message.as_deref(),
+            Some(THREE_D_UNSUPPORTED_MESSAGE)
+        );
+        for _ in 0..2 {
+            app.ensure_volume_for_selection(&context);
+            assert!(app.three_d.job.request().is_none());
+        }
     }
 
     #[test]
@@ -4023,6 +4759,75 @@ mod three_d_tests {
 
         assert_eq!(press_key(&mut app, egui::Key::Escape), 1);
         assert_eq!(app.three_d.view_mode, ViewMode::ThreeD(ThreeDMode::Mpr));
+    }
+
+    /// In 3D too, the toolbar button Tab leaves focused does not keep the
+    /// keys: the arrows step the plane without moving the focus, and Escape
+    /// leaves 3D.
+    #[test]
+    fn three_d_keys_work_after_tab_focuses_a_toolbar_button() {
+        let context = egui::Context::default();
+        let mut app = app_in_mpr(1.0);
+        app.about_dialog.startup_check_pending = false;
+        let indices = |app: &DicronApp| app.three_d.active.as_ref().unwrap().mpr.indices;
+        let focused = || context.memory(|memory| memory.focused());
+
+        run_app_frame(&context, &mut app, &[]);
+        run_app_frame(&context, &mut app, &[egui::Key::Tab]);
+        let button = focused();
+        assert!(button.is_some());
+        assert!(!context.text_edit_focused());
+        app.three_d.active.as_mut().unwrap().mpr.indices = [1, 1, 1];
+
+        for (key, expected) in [
+            (egui::Key::End, [1, 1, 0]),
+            (egui::Key::ArrowUp, [1, 1, 1]),
+            (egui::Key::ArrowDown, [1, 1, 0]),
+        ] {
+            run_app_frame(&context, &mut app, &[key]);
+            assert_eq!(indices(&app), expected, "{key:?}");
+            assert_eq!(focused(), button, "{key:?}");
+        }
+
+        run_app_frame(&context, &mut app, &[egui::Key::Escape]);
+        assert_eq!(app.three_d.view_mode, ViewMode::TwoD);
+    }
+
+    /// In the whole app, a text field being edited keeps the keys, and the
+    /// Escape that ends the edit stays the field's: only the next Escape
+    /// leaves 3D.
+    #[test]
+    fn a_text_field_being_edited_keeps_the_keys_and_its_escape() {
+        let context = egui::Context::default();
+        let mut app = app_in_mpr(1.0);
+        app.about_dialog.startup_check_pending = false;
+        let indices = |app: &DicronApp| app.three_d.active.as_ref().unwrap().mpr.indices;
+
+        run_app_frame(&context, &mut app, &[]);
+        for _ in 0..100 {
+            if context.text_edit_focused() {
+                break;
+            }
+            run_app_frame(&context, &mut app, &[egui::Key::Tab]);
+        }
+        assert!(context.text_edit_focused());
+        // egui gives a field its arrow keys from its second frame with focus.
+        run_app_frame(&context, &mut app, &[]);
+        // Each key would step the head to foot plane down to 0.
+        app.three_d.active.as_mut().unwrap().mpr.indices = [1, 1, 1];
+
+        for key in [egui::Key::ArrowDown, egui::Key::PageDown, egui::Key::End] {
+            run_app_frame(&context, &mut app, &[key]);
+            assert_eq!(indices(&app), [1, 1, 1], "{key:?}");
+            assert!(context.text_edit_focused(), "{key:?}");
+        }
+
+        run_app_frame(&context, &mut app, &[egui::Key::Escape]);
+        assert!(!context.text_edit_focused());
+        assert_eq!(app.three_d.view_mode, ViewMode::ThreeD(ThreeDMode::Mpr));
+
+        run_app_frame(&context, &mut app, &[egui::Key::Escape]);
+        assert_eq!(app.three_d.view_mode, ViewMode::TwoD);
     }
 
     #[test]

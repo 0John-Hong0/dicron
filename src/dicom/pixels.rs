@@ -8,7 +8,7 @@ use dicom_core::header::{HasLength, Header};
 use dicom_core::value::DataSetSequence;
 use dicom_core::{DataElement, PrimitiveValue, VR};
 use dicom_dictionary_std::{tags, uids};
-use dicom_encoding::adapters::PixelDataObject;
+use dicom_encoding::adapters::{DecodeError, PixelDataObject};
 use dicom_encoding::transfer_syntax::{Codec, TransferSyntaxIndex};
 use dicom_object::DefaultDicomObject;
 use dicom_pixeldata::{
@@ -20,7 +20,10 @@ use dicom_transfer_syntax_registry::TransferSyntaxRegistry;
 use super::jpeg_extended;
 use super::metadata::{DicomMetadata, extract_dicom_metadata};
 use super::overlay_planes::{OverlayBitmap, paint_overlay_bitmaps, read_overlay_bitmaps};
-use super::scan::{open_dicom_file, open_dicom_file_with_encoding};
+use super::scan::{
+    open_dicom_file, open_dicom_file_with_encoding, open_dicom_header_with_encoding,
+    open_dicom_tags_with_encoding,
+};
 use super::text_encoding::TextEncoding;
 
 /// The most samples (Rows x Columns x SamplesPerPixel) a single frame of
@@ -200,31 +203,247 @@ impl DecodedFrame {
     }
 }
 
+/// A DICOM file read once: its tags, ready to show, and the data set its
+/// frames are decoded from on request. Reading it decodes no pixels, so the
+/// tags can be shown while a frame decodes, or alone when none can be.
+pub(crate) struct DicomFile {
+    pub(crate) metadata: DicomMetadata,
+    /// The whole data set, or only the elements before its pixel data when
+    /// the rest could not be read.
+    object: DefaultDicomObject,
+    /// Why the whole data set could not be read, when only its start was.
+    read_error: Option<String>,
+}
+
+/// Why a frame of a file that was read cannot be shown, worded as the viewer
+/// shows it in the image's place. [`Self::detail`] gives the error behind it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum UndisplayableFrame {
+    /// Video, named by its codec: Dicron decodes no video.
+    Video(&'static str),
+    /// JPEG XL, which this build has no decoder for.
+    JpegXl,
+    /// Pixel data that contradicts itself, its attributes or the file, with
+    /// the error.
+    Damaged(String),
+    /// Valid pixel data in a form Dicron does not decode or draw, named in
+    /// plain words when it is known, with the error.
+    Unsupported { form: Option<String>, error: String },
+    /// Pixel data that could not be decoded or drawn for a reason that cannot
+    /// be told, with the error.
+    DecodeFailed(String),
+    /// The file could not be read whole, with the error: it may be cut short,
+    /// or still being copied, so reading it again may show its image.
+    Unreadable(String),
+}
+
+impl UndisplayableFrame {
+    /// Why pixel data could not be decoded or drawn, told from the types in
+    /// the error: a refusal by Dicron's own checks, or an error of a codec
+    /// behind dicom-pixeldata, which fails on a stream it cannot read.
+    pub(crate) fn from_error(error: &anyhow::Error) -> Self {
+        let detail = format!("{error:#}");
+        match error.downcast_ref::<PixelDataFault>() {
+            Some(PixelDataFault::Damaged(_)) => Self::Damaged(detail),
+            Some(PixelDataFault::Unsupported { form, .. }) => Self::Unsupported {
+                form: form.clone(),
+                error: detail,
+            },
+            None if error.chain().any(|cause| cause.is::<DecodeError>()) => Self::Damaged(detail),
+            None => Self::DecodeFailed(detail),
+        }
+    }
+
+    /// The error behind the reason, for a frame that was tried.
+    pub(crate) fn detail(&self) -> Option<&str> {
+        match self {
+            Self::Video(_) | Self::JpegXl => None,
+            Self::Damaged(error)
+            | Self::Unsupported { error, .. }
+            | Self::DecodeFailed(error)
+            | Self::Unreadable(error) => Some(error),
+        }
+    }
+}
+
+impl std::fmt::Display for UndisplayableFrame {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Video(codec) => write!(
+                formatter,
+                "{codec} video can't be displayed. Dicron shows its tags only."
+            ),
+            Self::JpegXl => formatter.write_str("JPEG XL images can't be displayed yet."),
+            Self::Damaged(_) | Self::Unreadable(_) => {
+                formatter.write_str("This image seems to be damaged, so it can't be displayed.")
+            }
+            Self::Unsupported {
+                form: Some(form), ..
+            } => write!(
+                formatter,
+                "Dicron can't display this kind of image ({form})."
+            ),
+            Self::Unsupported { form: None, .. } => {
+                formatter.write_str("Dicron can't display this kind of image.")
+            }
+            Self::DecodeFailed(_) => formatter.write_str("This image can't be displayed."),
+        }
+    }
+}
+
+impl std::error::Error for UndisplayableFrame {}
+
+/// Pixel data that Dicron's own checks refuse, for a reason they can tell. It
+/// displays as its message, the technical detail.
+#[derive(Debug)]
+enum PixelDataFault {
+    /// Pixel data that contradicts itself, its attributes or the file.
+    Damaged(String),
+    /// Valid pixel data in a form Dicron does not decode or draw, named in
+    /// plain words when it is known.
+    Unsupported {
+        form: Option<String>,
+        message: String,
+    },
+}
+
+impl std::fmt::Display for PixelDataFault {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Damaged(message) | Self::Unsupported { message, .. } => {
+                formatter.write_str(message)
+            }
+        }
+    }
+}
+
+impl std::error::Error for PixelDataFault {}
+
+fn damaged(message: impl Into<String>) -> PixelDataFault {
+    PixelDataFault::Damaged(message.into())
+}
+
+fn unsupported(form: Option<&str>, message: impl Into<String>) -> PixelDataFault {
+    PixelDataFault::Unsupported {
+        form: form.map(str::to_owned),
+        message: message.into(),
+    }
+}
+
+/// The codec of a video transfer syntax, in plain words, or `None` for a
+/// transfer syntax that is not video.
+pub(super) fn video_codec(transfer_syntax: &str) -> Option<&'static str> {
+    match transfer_syntax {
+        uids::MPEG2MPML | uids::MPEG2MPMLF | uids::MPEG2MPHL | uids::MPEG2MPHLF => Some("MPEG-2"),
+        uids::MPEG4HP41
+        | uids::MPEG4HP41F
+        | uids::MPEG4HP41BD
+        | uids::MPEG4HP41BDF
+        | uids::MPEG4HP422D
+        | uids::MPEG4HP422DF
+        | uids::MPEG4HP423D
+        | uids::MPEG4HP423DF
+        | uids::MPEG4HP42STEREO
+        | uids::MPEG4HP42STEREOF => Some("H.264"),
+        uids::HEVCMP51 | uids::HEVCM10P51 => Some("HEVC"),
+        _ => None,
+    }
+}
+
+/// Read a DICOM file and its tags, decoding no pixels. A file that cannot be
+/// read whole, such as one whose pixel data runs past its end, still gives
+/// the tags before its pixel data, and says why it has no image.
+pub(crate) fn read_dicom_file_with_encoding(
+    dicom_path: &Path,
+    text_encoding: TextEncoding,
+) -> Result<DicomFile> {
+    let (opened, read_error) = match open_dicom_file_with_encoding(dicom_path, text_encoding) {
+        Ok(opened) => (opened, None),
+        Err(error) => match open_dicom_header_with_encoding(dicom_path, text_encoding) {
+            Ok(header) => (header, Some(format!("{error:#}"))),
+            Err(_) => {
+                return Err(error).with_context(|| {
+                    format!("could not open DICOM file {}", dicom_path.display())
+                });
+            }
+        },
+    };
+    let metadata = extract_dicom_metadata(&opened.object, opened.original_meta.as_ref());
+
+    Ok(DicomFile {
+        metadata,
+        object: opened.object,
+        read_error,
+    })
+}
+
+/// Read only the tags of a DICOM file, those before its pixel data, which is
+/// left unread, so the tags show without waiting for the pixels.
+pub(crate) fn read_dicom_tags_with_encoding(
+    dicom_path: &Path,
+    text_encoding: TextEncoding,
+) -> Result<DicomMetadata> {
+    let opened = open_dicom_tags_with_encoding(dicom_path, text_encoding)
+        .with_context(|| format!("could not open DICOM file {}", dicom_path.display()))?;
+
+    Ok(extract_dicom_metadata(
+        &opened.object,
+        opened.original_meta.as_ref(),
+    ))
+}
+
+impl DicomFile {
+    /// Decode a single frame, or say why it cannot be shown. This is the
+    /// expensive step (decompress); callers cache the result and use
+    /// [`render_frame`] for window/level changes.
+    pub(crate) fn decode_frame(
+        &self,
+        frame_index: u32,
+    ) -> Result<DecodedFrame, UndisplayableFrame> {
+        let transfer_syntax = self.object.meta().transfer_syntax();
+        if let Some(codec) = video_codec(transfer_syntax) {
+            return Err(UndisplayableFrame::Video(codec));
+        }
+        if matches!(
+            transfer_syntax,
+            uids::JPEGXL_LOSSLESS | uids::JPEGXLJPEG_RECOMPRESSION | uids::JPEGXL
+        ) {
+            return Err(UndisplayableFrame::JpegXl);
+        }
+        if let Some(error) = &self.read_error {
+            return Err(UndisplayableFrame::Unreadable(error.clone()));
+        }
+
+        contain_decoder_panic(|| decode_frame(&self.object, frame_index))
+            .map_err(|error| UndisplayableFrame::from_error(&error))
+    }
+}
+
+#[cfg(test)]
 pub(crate) struct LoadedFrame {
     pub(crate) frame: DecodedFrame,
     pub(crate) metadata: DicomMetadata,
 }
 
-/// Open a DICOM file, extract its metadata, and decode a single frame.
-/// This is the expensive step (disk read + decompress); callers cache the
-/// result and use [`render_frame`] for window/level changes.
+/// Read a DICOM file and decode a single frame, failing when either fails.
 #[cfg(test)]
 pub(crate) fn load_dicom_frame(dicom_path: &Path, frame_index: u32) -> Result<LoadedFrame> {
     load_dicom_frame_with_encoding(dicom_path, frame_index, TextEncoding::DicomDefault)
 }
 
+#[cfg(test)]
 pub(crate) fn load_dicom_frame_with_encoding(
     dicom_path: &Path,
     frame_index: u32,
     text_encoding: TextEncoding,
 ) -> Result<LoadedFrame> {
-    let opened = open_dicom_file_with_encoding(dicom_path, text_encoding)
-        .with_context(|| format!("could not open DICOM file {}", dicom_path.display()))?;
-    let dicom_object = opened.object;
-    let metadata = extract_dicom_metadata(&dicom_object, opened.original_meta.as_ref());
-    let frame = contain_decoder_panic(|| decode_frame(&dicom_object, frame_index))?;
+    let file = read_dicom_file_with_encoding(dicom_path, text_encoding)?;
+    let frame = file.decode_frame(frame_index)?;
 
-    Ok(LoadedFrame { frame, metadata })
+    Ok(LoadedFrame {
+        frame,
+        metadata: file.metadata,
+    })
 }
 
 pub(crate) fn load_dicom_thumbnail(
@@ -375,15 +594,17 @@ fn rle_segment_starts(fragment: &[u8], layout: FrameLayout) -> Result<Vec<usize>
         fragment
             .get(index * 4..index * 4 + 4)
             .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()) as usize)
-            .context("the RLE pixel data is damaged: its header is cut short")
+            .with_context(|| damaged("the RLE pixel data is damaged: its header is cut short"))
     };
     let segment_count = header_value(0)?;
     // Each byte of each sample has a segment of its own.
     let needed = usize::from(layout.samples_per_pixel) * layout.bytes_per_sample() as usize;
     ensure!(
         (needed.max(1)..=MAX_SEGMENTS).contains(&segment_count),
-        "the RLE pixel data is damaged: its header lists {segment_count} segments \
-         where {needed} are needed"
+        damaged(format!(
+            "the RLE pixel data is damaged: its header lists {segment_count} segments \
+             where {needed} are needed"
+        ))
     );
     let starts = (1..=segment_count)
         .map(header_value)
@@ -400,8 +621,10 @@ fn rle_segment_starts(fragment: &[u8], layout: FrameLayout) -> Result<Vec<usize>
             && needed_segments
                 .iter()
                 .all(|&(start, end)| start < end && end <= fragment.len()),
-        "the RLE pixel data is damaged: its segment offsets are out of order \
-         or outside the fragment"
+        damaged(
+            "the RLE pixel data is damaged: its segment offsets are out of order \
+             or outside the fragment"
+        )
     );
     let lengths: Vec<u64> = needed_segments
         .iter()
@@ -411,17 +634,19 @@ fn rle_segment_starts(fragment: &[u8], layout: FrameLayout) -> Result<Vec<usize>
         lengths
             .iter()
             .all(|&length| length * MAX_PACKBITS_EXPANSION >= layout.pixels()),
-        "the RLE pixel data is damaged: a segment is too short for a {} x {} image",
-        layout.columns,
-        layout.rows
+        damaged(format!(
+            "the RLE pixel data is damaged: a segment is too short for a {} x {} image",
+            layout.columns, layout.rows
+        ))
     );
     ensure!(
         lengths
             .iter()
             .all(|&length| length <= MAX_PACKBITS_BYTES_PER_BYTE * layout.pixels() + 1),
-        "the RLE pixel data is damaged: a segment is longer than a {} x {} image needs",
-        layout.columns,
-        layout.rows
+        damaged(format!(
+            "the RLE pixel data is damaged: a segment is longer than a {} x {} image needs",
+            layout.columns, layout.rows
+        ))
     );
     Ok(starts)
 }
@@ -441,25 +666,28 @@ fn inflate_frame(
         .get(uids::DEFLATED_EXPLICIT_VR_LITTLE_ENDIAN)
         .map(|transfer_syntax| transfer_syntax.codec())
     else {
-        bail!("this build has no decoder for Deflated Image Frame Compression");
+        bail!(unsupported(
+            Some("Deflated Image Frame Compression"),
+            "this build has no decoder for Deflated Image Frame Compression"
+        ));
     };
     let mut samples = Vec::new();
     std::io::copy(
         &mut std::io::Read::take(inflater.adapt_reader(Box::new(fragment)), expected + 1),
         &mut samples,
     )
-    .context("the deflated pixel data is damaged")?;
+    .with_context(|| damaged("the deflated pixel data is damaged"))?;
     ensure!(
         samples.len() as u64 <= expected,
-        "the deflated pixel data is damaged: a frame inflates to more than the {expected} bytes \
-         of a {} x {} image",
-        layout.columns,
-        layout.rows
+        damaged(format!(
+            "the deflated pixel data is damaged: a frame inflates to more than the {expected} \
+             bytes of a {} x {} image",
+            layout.columns, layout.rows
+        ))
     );
     ensure!(
         samples.len() as u64 == expected,
-        "the pixel data holds no frame {}",
-        frame + 1
+        damaged(format!("the pixel data holds no frame {}", frame + 1))
     );
     Ok(samples)
 }
@@ -530,12 +758,14 @@ fn jpeg_header_segments(stream: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
 fn jpeg_ls_samples_by_plane(stream: &[u8]) -> Result<bool> {
     let (_, scan) = jpeg_header_segments(stream)
         .find(|&(marker, _)| marker == 0xDA)
-        .context("missing JPEG-LS scan header")?;
-    let (&components, fields) = scan.split_first().context("empty JPEG-LS scan header")?;
+        .with_context(|| damaged("missing JPEG-LS scan header"))?;
+    let (&components, fields) = scan
+        .split_first()
+        .with_context(|| damaged("empty JPEG-LS scan header"))?;
     match (components, fields.get(2 * usize::from(components)..)) {
         (1, Some([_, 0, _])) => Ok(true),
         (3, Some([_, 1 | 2, _])) => Ok(false),
-        _ => bail!("invalid JPEG-LS color interleave mode"),
+        _ => bail!(damaged("invalid JPEG-LS color interleave mode")),
     }
 }
 
@@ -793,7 +1023,7 @@ fn native_ybr_frame(
     let stored = data
         .get(start..)
         .and_then(|rest| rest.get(..frame_bytes))
-        .with_context(|| format!("the pixel data holds no complete frame {number}"))?;
+        .with_context(|| damaged(format!("the pixel data holds no complete frame {number}")))?;
     if subsampled {
         ybr_full_422_frame(object, frame, layout, stored)
     } else {
@@ -905,9 +1135,16 @@ fn native_rle_frame(
 ) -> Result<DefaultDicomObject> {
     ensure!(
         matches!(layout.samples_per_pixel, 1 | 3) && matches!(layout.bits_allocated, 8 | 16 | 32),
-        "RLE images of {} samples per pixel with {} bits allocated are not supported",
-        layout.samples_per_pixel,
-        layout.bits_allocated
+        unsupported(
+            Some(&format!(
+                "RLE Lossless, {} samples per pixel of {} bits",
+                layout.samples_per_pixel, layout.bits_allocated
+            )),
+            format!(
+                "RLE images of {} samples per pixel with {} bits allocated are not supported",
+                layout.samples_per_pixel, layout.bits_allocated
+            )
+        )
     );
     let starts = rle_segment_starts(fragment, layout)?;
     let ends = starts[1..].iter().copied().chain([fragment.len()]);
@@ -922,7 +1159,7 @@ fn native_rle_frame(
             .chunks_exact_mut(bytes_per_pixel)
             .map(|pixel| &mut pixel[offset]);
         unpack_rle_segment(&fragment[start..end], destination)
-            .context("the RLE pixel data is damaged")?;
+            .with_context(|| damaged("the RLE pixel data is damaged"))?;
     }
 
     if photometric_interpretation(dicom_object) == Some(PhotometricInterpretation::YbrFull) {
@@ -1040,13 +1277,16 @@ pub(crate) fn decode_pixel_frame(
 /// Checks that every frame offset points to a fragment item header. Offsets
 /// include the eight-byte item header of each preceding fragment.
 fn validate_frame_offsets(fragments: &[Vec<u8>], offsets: &[u32], frames: u32) -> Result<()> {
-    let invalid =
-        "the compressed pixel data is damaged: its offset table does not match its fragments";
+    let invalid = || {
+        damaged(
+            "the compressed pixel data is damaged: its offset table does not match its fragments",
+        )
+    };
     ensure!(
         offsets.len() == frames as usize
             && offsets.first() == Some(&0)
             && offsets.windows(2).all(|pair| pair[0] < pair[1]),
-        "{invalid}"
+        invalid()
     );
     let mut fragment_starts = fragments.iter().scan(0_u64, |offset, fragment| {
         let start = *offset;
@@ -1056,7 +1296,7 @@ fn validate_frame_offsets(fragments: &[Vec<u8>], offsets: &[u32], frames: u32) -
     for offset in offsets.iter().copied().map(u64::from) {
         ensure!(
             fragment_starts.find(|&start| start >= offset) == Some(offset),
-            "{invalid}"
+            invalid()
         );
     }
     Ok(())
@@ -1116,12 +1356,15 @@ fn decode_pixel_frame_inner(
         if single_fragment_codec {
             ensure!(
                 fragments.len() <= frames as usize,
-                "the compressed pixel data has more than one fragment per frame"
+                damaged("the compressed pixel data has more than one fragment per frame")
             );
         } else if offsets.is_empty() {
             ensure!(
                 frames == 1 || fragments.len() == frames as usize,
-                "fragmented multi-frame pixel data requires a frame offset table"
+                unsupported(
+                    None,
+                    "fragmented multi-frame pixel data requires a frame offset table"
+                )
             );
         }
     }
@@ -1130,29 +1373,31 @@ fn decode_pixel_frame_inner(
         uids::JPEG_LOSSLESS | uids::JPEG_LOSSLESS_SV1
     ) && uses_jpeg_restart_intervals(object, frame)
     {
-        bail!(
+        bail!(unsupported(
+            Some("JPEG Lossless with restart intervals"),
             "this JPEG Lossless image uses restart intervals, which the JPEG decoder reads wrongly"
-        );
+        ));
     }
     let mut ybr_by_plane = false;
     if let Some(layout) = layout
         && let Some(read_size) = codestream_size_reader(transfer_syntax)
     {
-        let stream = object
-            .frame_pixel_data(frame)
-            .context("the compressed pixel data is damaged: its frame header is missing")?;
-        let size = read_size(&stream)
-            .context("the compressed pixel data is damaged: its frame header is missing")?;
+        let missing =
+            || damaged("the compressed pixel data is damaged: its frame header is missing");
+        let stream = object.frame_pixel_data(frame).with_context(missing)?;
+        let size = read_size(&stream).with_context(missing)?;
         ensure!(
             size.agrees_with(layout),
-            "the compressed pixel data is damaged: its frame header describes {} x {} pixels \
-             of {} samples, where the attributes describe {} x {} pixels of {}",
-            size.columns,
-            size.rows,
-            size.components,
-            layout.columns,
-            layout.rows,
-            layout.samples_per_pixel
+            damaged(format!(
+                "the compressed pixel data is damaged: its frame header describes {} x {} pixels \
+                 of {} samples, where the attributes describe {} x {} pixels of {}",
+                size.columns,
+                size.rows,
+                size.components,
+                layout.columns,
+                layout.rows,
+                layout.samples_per_pixel
+            ))
         );
         if photometric == Some(PhotometricInterpretation::YbrFull)
             && matches!(
@@ -1212,6 +1457,16 @@ fn decode_pixel_frame_inner(
     {
         jpeg_extended::decode_frame(object, frame)
     } else {
+        // The library refuses a transfer syntax it has no decoder for with an
+        // error that does not say so in its type: it is refused here by name.
+        if let Some(syntax) = TransferSyntaxRegistry.get(transfer_syntax)
+            && !syntax.can_decode_all()
+        {
+            bail!(unsupported(
+                Some(syntax.name()),
+                format!("this build has no decoder for {}", syntax.name())
+            ));
+        }
         object.decode_pixel_data_frame(frame).map_err(Into::into)
     };
     let decoded =
@@ -1298,6 +1553,30 @@ fn render_decoded_frame(
     implicit_window: Option<DicomWindow>,
     overlay_bitmaps: &[OverlayBitmap],
 ) -> Result<image::RgbaImage> {
+    // The converter draws one sample a pixel as grayscale, and three as RGB or
+    // full-range YBR. It refuses other forms with an error that does not say
+    // so in its type, so they are refused here, by name.
+    let photometric = decoded.photometric_interpretation();
+    ensure!(
+        matches!(
+            (decoded.samples_per_pixel(), photometric),
+            (1, _)
+                | (
+                    3,
+                    PhotometricInterpretation::Rgb
+                        | PhotometricInterpretation::YbrFull
+                        | PhotometricInterpretation::YbrFull422
+                )
+        ),
+        unsupported(
+            Some(photometric.as_str()),
+            format!(
+                "could not convert DICOM pixel data to image: {photometric} images of {} \
+                 samples per pixel are not supported",
+                decoded.samples_per_pixel()
+            )
+        )
+    );
     let voi_lut = match window.or(implicit_window) {
         Some(window) if window.center.is_finite() && window.width.is_finite() => {
             VoiLutOption::Custom(WindowLevel {
@@ -1632,10 +1911,13 @@ mod tests {
     use dicom_transfer_syntax_registry::{TransferSyntaxIndex, TransferSyntaxRegistry};
 
     use super::{
-        DicomWindow, PixelProbeValue, decode_frame, finite_value_range, jpeg_frame_size,
-        jpeg_restart_interval, load_dicom_frame, load_dicom_thumbnail, monochrome_test_frame,
-        render_frame, thumbnail_dimensions, write_rle_test_slice,
+        DicomFile, DicomMetadata, DicomWindow, PixelProbeValue, UndisplayableFrame, decode_frame,
+        finite_value_range, jpeg_frame_size, jpeg_restart_interval, load_dicom_frame,
+        load_dicom_thumbnail, monochrome_test_frame, read_dicom_file_with_encoding,
+        read_dicom_tags_with_encoding, render_frame, thumbnail_dimensions, video_codec,
+        write_rle_test_slice,
     };
+    use crate::dicom::TextEncoding;
 
     /// A compressed file cut short must fail to open, not take the
     /// application down with a panic inside the decoder.
@@ -4743,5 +5025,409 @@ mod tests {
         assert_eq!(frame.default_center_width(), (0.375, 1.0));
         let full_dynamic = frame.full_dynamic_window().unwrap();
         assert_eq!((full_dynamic.center, full_dynamic.width), (0.375, 1.0));
+    }
+
+    /// `object`, named `patient_name`, written to a file and read back the
+    /// way the viewer reads a file it shows.
+    fn read_back(label: &str, mut object: DefaultDicomObject, patient_name: &str) -> DicomFile {
+        object.put_element(DataElement::new(
+            tags::PATIENT_NAME,
+            VR::PN,
+            PrimitiveValue::from(patient_name),
+        ));
+        let path = std::env::temp_dir().join(format!(
+            "dicron-pixels-read-{label}-{}.dcm",
+            std::process::id()
+        ));
+        object.write_to_file(&path).unwrap();
+        let file = read_dicom_file_with_encoding(&path, TextEncoding::DicomDefault);
+        std::fs::remove_file(&path).unwrap();
+        file.unwrap()
+    }
+
+    fn patient_name(file: &DicomFile) -> Option<&str> {
+        file.metadata
+            .all_items
+            .iter()
+            .find(|item| item.tag == "(0010,0010)")
+            .map(|item| item.value.as_str())
+    }
+
+    /// A video or JPEG XL file still has its tags read, and says in plain
+    /// words why it has no image, naming its kind of pixel data. The video
+    /// declares 90 frames in one fragment, as a recorded stream does.
+    #[test]
+    fn video_and_jpeg_xl_files_read_their_tags_and_say_why_they_show_no_image() {
+        for (transfer_syntax, number_of_frames, reason, message) in [
+            (
+                "1.2.840.10008.1.2.4.102",
+                "90",
+                UndisplayableFrame::Video("H.264"),
+                "H.264 video can't be displayed. Dicron shows its tags only.",
+            ),
+            (
+                "1.2.840.10008.1.2.4.110",
+                "1",
+                UndisplayableFrame::JpegXl,
+                "JPEG XL images can't be displayed yet.",
+            ),
+        ] {
+            let mut object =
+                compressed_test_object(transfer_syntax, VR::US, 16, 16, 8, vec![0x5A; 64]);
+            object.put_element(DataElement::new(
+                tags::NUMBER_OF_FRAMES,
+                VR::IS,
+                PrimitiveValue::from(number_of_frames),
+            ));
+
+            let file = read_back("undecodable", object, "Sample^Undecodable");
+
+            assert_eq!(patient_name(&file), Some("Sample^Undecodable"));
+            let decoded = file.decode_frame(0);
+            assert_eq!(decoded.as_ref().err(), Some(&reason), "{transfer_syntax}");
+            assert_eq!(decoded.err().unwrap().to_string(), message);
+        }
+    }
+
+    /// Every video transfer syntax names its codec, and no other does.
+    #[test]
+    fn every_video_transfer_syntax_names_its_codec() {
+        for (transfer_syntaxes, codec) in [
+            (
+                &[
+                    "1.2.840.10008.1.2.4.100",
+                    "1.2.840.10008.1.2.4.100.1",
+                    "1.2.840.10008.1.2.4.101",
+                    "1.2.840.10008.1.2.4.101.1",
+                ][..],
+                "MPEG-2",
+            ),
+            (
+                &[
+                    "1.2.840.10008.1.2.4.102",
+                    "1.2.840.10008.1.2.4.102.1",
+                    "1.2.840.10008.1.2.4.103",
+                    "1.2.840.10008.1.2.4.103.1",
+                    "1.2.840.10008.1.2.4.104",
+                    "1.2.840.10008.1.2.4.104.1",
+                    "1.2.840.10008.1.2.4.105",
+                    "1.2.840.10008.1.2.4.105.1",
+                    "1.2.840.10008.1.2.4.106",
+                    "1.2.840.10008.1.2.4.106.1",
+                ][..],
+                "H.264",
+            ),
+            (
+                &["1.2.840.10008.1.2.4.107", "1.2.840.10008.1.2.4.108"][..],
+                "HEVC",
+            ),
+        ] {
+            for transfer_syntax in transfer_syntaxes {
+                assert_eq!(
+                    video_codec(transfer_syntax),
+                    Some(codec),
+                    "{transfer_syntax}"
+                );
+            }
+        }
+        for transfer_syntax in [
+            uids::EXPLICIT_VR_LITTLE_ENDIAN,
+            uids::JPEG_BASELINE8_BIT,
+            uids::JPEG2000,
+            uids::JPEGXL,
+            "1.2.840.10008.1.2.4.109",
+        ] {
+            assert_eq!(video_codec(transfer_syntax), None, "{transfer_syntax}");
+        }
+    }
+
+    /// A JPEG whose start was overwritten with zeros still has its tags
+    /// read, and says it seems to be damaged, with the error behind it.
+    #[test]
+    fn a_damaged_jpeg_reads_its_tags_and_says_it_seems_damaged() {
+        let samples: Vec<u16> = (0..256).map(|index| index % 251).collect();
+        let jpeg = encoded_object(uids::JPEG_BASELINE8_BIT, (16, 16, 1), 8, &samples);
+        let (offsets, mut fragments) = pixel_fragments(&jpeg);
+        fragments[0][..64].fill(0);
+        let damaged = with_fragments(&jpeg, offsets, fragments);
+        let decoder_error = decode_error(&damaged);
+
+        let file = read_back("damaged-jpeg", damaged, "Sample^Damaged");
+
+        assert_eq!(patient_name(&file), Some("Sample^Damaged"));
+        let reason = file
+            .decode_frame(0)
+            .err()
+            .expect("the damaged JPEG decoded");
+        assert_eq!(reason, UndisplayableFrame::Damaged(decoder_error.clone()));
+        assert_eq!(
+            reason.to_string(),
+            "This image seems to be damaged, so it can't be displayed."
+        );
+        assert_eq!(reason.detail(), Some(decoder_error.as_str()));
+        assert!(decoder_error.contains("damaged"), "{decoder_error}");
+    }
+
+    /// Why the first frame of `object` cannot be shown, told as
+    /// [`DicomFile::decode_frame`] tells it, or as a frame that decodes but
+    /// cannot be drawn is.
+    fn reason_shown(object: &DefaultDicomObject) -> UndisplayableFrame {
+        let error = match super::contain_decoder_panic(|| decode_frame(object, 0)) {
+            Ok(frame) => render_frame(&frame, None)
+                .err()
+                .expect("the frame was drawn"),
+            Err(error) => error,
+        };
+        UndisplayableFrame::from_error(&error)
+    }
+
+    /// Pixel data that contradicts itself, its attributes or the codec is
+    /// said to seem damaged, with the error behind it: a JPEG with no frame
+    /// header, a JPEG whose Huffman table the library decoder refuses, a
+    /// JPEG frame header that disagrees with Rows and Columns, an RLE header
+    /// cut short, and a frame offset table that does not match its fragments.
+    #[test]
+    fn damaged_pixel_data_is_said_to_seem_damaged() {
+        let samples: Vec<u16> = (0..256).map(|index| index % 251).collect();
+        let jpeg = encoded_object(uids::JPEG_BASELINE8_BIT, (16, 16, 1), 8, &samples);
+        let (offsets, fragments) = pixel_fragments(&jpeg);
+        let mut no_frame_header = fragments.clone();
+        no_frame_header[0][..64].fill(0);
+        let mut bad_huffman_table = fragments.clone();
+        // The sixteen code counts after the table's class and number: more
+        // codes than the segment holds.
+        let counts = segment_offset(&bad_huffman_table[0], 0xC4) + 5;
+        bad_huffman_table[0][counts..counts + 16].fill(0xFF);
+        let mut larger_frame_header = fragments.clone();
+        enlarge_frame_header(
+            &mut larger_frame_header[0],
+            segment_offset(&fragments[0], 0xC0),
+        );
+        let mut two_frames = with_fragments(&jpeg, vec![0, 4], fragments.clone());
+        two_frames.put_element(DataElement::new(
+            tags::NUMBER_OF_FRAMES,
+            VR::IS,
+            PrimitiveValue::from("2"),
+        ));
+
+        for (object, error) in [
+            (
+                with_fragments(&jpeg, offsets.clone(), no_frame_header),
+                "its frame header is missing",
+            ),
+            (
+                with_fragments(&jpeg, offsets.clone(), bad_huffman_table),
+                "could not decode DICOM pixel data frame 1",
+            ),
+            (
+                with_fragments(&jpeg, offsets, larger_frame_header),
+                "its frame header describes",
+            ),
+            (
+                compressed_test_object(uids::RLE_LOSSLESS, VR::US, 2, 2, 8, vec![1, 0]),
+                "its header is cut short",
+            ),
+            (two_frames, "its offset table does not match its fragments"),
+        ] {
+            let reason = reason_shown(&object);
+            assert!(
+                matches!(reason, UndisplayableFrame::Damaged(_)),
+                "{reason:?}"
+            );
+            assert_eq!(
+                reason.to_string(),
+                "This image seems to be damaged, so it can't be displayed."
+            );
+            assert!(reason.detail().unwrap().contains(error), "{reason:?}");
+        }
+    }
+
+    /// Valid pixel data in a form Dicron does not decode or draw says so,
+    /// naming the form when it is known, with the error behind it: a JPEG
+    /// Lossless stream with restart intervals, a transfer syntax the library
+    /// has no decoder for, a frame in the HSV colour model, and frames that
+    /// span fragments with no offset table to find them by.
+    #[test]
+    fn unsupported_pixel_data_says_dicron_cannot_display_its_kind() {
+        let mut hsv = rgb_two_by_two([10, 20, 30].repeat(4));
+        hsv.put_element(DataElement::new(
+            tags::PHOTOMETRIC_INTERPRETATION,
+            VR::CS,
+            PrimitiveValue::from("HSV"),
+        ));
+        let samples: Vec<u16> = (0..256).map(|index| index % 251).collect();
+        let jpeg = encoded_object(uids::JPEG_BASELINE8_BIT, (16, 16, 1), 8, &samples);
+        let (_, fragments) = pixel_fragments(&jpeg);
+        let mut split_frames = with_fragments(&jpeg, Vec::new(), vec![fragments[0].clone(); 3]);
+        split_frames.put_element(DataElement::new(
+            tags::NUMBER_OF_FRAMES,
+            VR::IS,
+            PrimitiveValue::from("2"),
+        ));
+
+        for (object, message, error) in [
+            (
+                compressed_test_object(
+                    uids::JPEG_LOSSLESS_SV1,
+                    VR::US,
+                    2,
+                    2,
+                    16,
+                    jpeg_lossless_stream(1),
+                ),
+                "Dicron can't display this kind of image (JPEG Lossless with restart intervals).",
+                "uses restart intervals",
+            ),
+            (
+                compressed_test_object(uids::JPIP_REFERENCED, VR::US, 2, 2, 8, vec![0; 16]),
+                "Dicron can't display this kind of image (JPIP Referenced).",
+                "this build has no decoder for JPIP Referenced",
+            ),
+            (
+                hsv,
+                "Dicron can't display this kind of image (HSV).",
+                "HSV images of 3 samples per pixel are not supported",
+            ),
+            (
+                split_frames,
+                "Dicron can't display this kind of image.",
+                "requires a frame offset table",
+            ),
+        ] {
+            let reason = reason_shown(&object);
+            assert!(
+                matches!(reason, UndisplayableFrame::Unsupported { .. }),
+                "{reason:?}"
+            );
+            assert_eq!(reason.to_string(), message);
+            assert!(reason.detail().unwrap().contains(error), "{reason:?}");
+        }
+    }
+
+    /// When the cause cannot be told apart, the viewer says only that the
+    /// image can't be displayed, with the error behind it: a frame larger
+    /// than the viewer decodes, and a decoder that panics.
+    #[test]
+    fn pixel_data_that_fails_for_a_reason_not_told_apart_cannot_be_displayed() {
+        let too_large =
+            compressed_test_object(uids::JPEG_BASELINE8_BIT, VR::US, 65535, 65535, 8, vec![]);
+        let panicked = super::contain_decoder_panic::<()>(|| panic!("a decoder bug"))
+            .expect_err("the panic was contained");
+
+        for (reason, error) in [
+            (
+                reason_shown(&too_large),
+                "the image is too large to display",
+            ),
+            (
+                UndisplayableFrame::from_error(&panicked),
+                "the pixel data is damaged or not supported",
+            ),
+        ] {
+            assert!(
+                matches!(reason, UndisplayableFrame::DecodeFailed(_)),
+                "{reason:?}"
+            );
+            assert_eq!(reason.to_string(), "This image can't be displayed.");
+            assert!(reason.detail().unwrap().contains(error), "{reason:?}");
+        }
+    }
+
+    /// Reading the tags apart from the pixels changes nothing for a file
+    /// that decodes: a CT slice keeps its tags, its rescaled values and the
+    /// window it states.
+    #[test]
+    fn a_ct_slice_reads_its_tags_then_decodes_its_frame() {
+        let mut object = sixteen_bit_image("MONOCHROME2", 12, 0, [0, 1024, 2048, 4095]);
+        for (tag, value) in [
+            (tags::RESCALE_INTERCEPT, "-1024"),
+            (tags::RESCALE_SLOPE, "1"),
+            (tags::WINDOW_CENTER, "40"),
+            (tags::WINDOW_WIDTH, "400"),
+        ] {
+            object.put_element(DataElement::new(tag, VR::DS, PrimitiveValue::from(value)));
+        }
+        object.put_element(DataElement::new(tags::MODALITY, VR::CS, "CT"));
+
+        let file = read_back("ct-slice", object, "Sample^Ct");
+
+        assert_eq!(patient_name(&file), Some("Sample^Ct"));
+        assert_eq!(file.metadata.overlay.modality.as_deref(), Some("CT"));
+        let frame = file.decode_frame(0).unwrap();
+        let probes: Vec<_> = (0..2)
+            .flat_map(|y| (0..2).map(move |x| (x, y)))
+            .map(|(x, y)| frame.pixel_probe(x, y))
+            .collect();
+        assert_eq!(
+            probes,
+            [-1024.0, 0.0, 1024.0, 3071.0].map(|value| Some(PixelProbeValue::Monochrome(value)))
+        );
+        assert_eq!(frame.default_center_width(), (40.0, 400.0));
+        assert_eq!(frame.frame_count, 1);
+    }
+
+    /// Reading a file's tags alone reads the elements before its Pixel Data
+    /// and stops there: the Pixel Data and what follows it are not read,
+    /// where reading the file for its image lists them. A deflated data set
+    /// can only be read whole, and still shows its tags.
+    #[test]
+    fn the_tags_alone_are_read_up_to_the_pixel_data() {
+        fn shown(metadata: &DicomMetadata, tag: &str) -> Option<String> {
+            metadata
+                .all_items
+                .iter()
+                .find(|item| item.tag == tag)
+                .map(|item| item.value.clone())
+        }
+
+        for transfer_syntax in [
+            uids::EXPLICIT_VR_LITTLE_ENDIAN,
+            uids::DEFLATED_EXPLICIT_VR_LITTLE_ENDIAN,
+        ] {
+            let mut object = sixteen_bit_image("MONOCHROME2", 12, 0, [0, 1024, 2048, 4095]);
+            object.put_element(DataElement::new(
+                tags::PATIENT_NAME,
+                VR::PN,
+                PrimitiveValue::from("Tags^Only"),
+            ));
+            object.put_element(DataElement::new(
+                tags::DATA_SET_TRAILING_PADDING,
+                VR::OB,
+                PrimitiveValue::from(vec![0_u8; 4]),
+            ));
+            object.update_meta(|meta| meta.transfer_syntax = transfer_syntax.to_owned());
+            let path = std::env::temp_dir().join(format!(
+                "dicron-pixels-tags-only-{transfer_syntax}-{}.dcm",
+                std::process::id()
+            ));
+            object.write_to_file(&path).unwrap();
+
+            let tags_only = read_dicom_tags_with_encoding(&path, TextEncoding::DicomDefault);
+            let whole = read_dicom_file_with_encoding(&path, TextEncoding::DicomDefault);
+            std::fs::remove_file(&path).unwrap();
+
+            let tags_only = tags_only.unwrap();
+            let whole = whole.unwrap().metadata;
+            let read_whole = transfer_syntax == uids::DEFLATED_EXPLICIT_VR_LITTLE_ENDIAN;
+            assert_eq!(
+                shown(&tags_only, "(0010,0010)").as_deref(),
+                Some("Tags^Only")
+            );
+            assert_eq!(
+                shown(&tags_only, "(0028,0010)"),
+                shown(&whole, "(0028,0010)")
+            );
+            for after_the_header in ["(7FE0,0010)", "(FFFC,FFFC)"] {
+                assert!(
+                    shown(&whole, after_the_header).is_some(),
+                    "{after_the_header}"
+                );
+                assert_eq!(
+                    shown(&tags_only, after_the_header).is_some(),
+                    read_whole,
+                    "{transfer_syntax} {after_the_header}"
+                );
+            }
+        }
     }
 }

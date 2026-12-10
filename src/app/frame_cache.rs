@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::dicom::{DecodedFrame, DicomMetadata, MetadataItem};
+use crate::dicom::{DecodedFrame, DicomMetadata, MetadataItem, UndisplayableFrame};
 
 const DEFAULT_CACHE_CAPACITY: usize = 32;
 /// Holds a full cache of 512 x 512 CT or MR slices (about 2.6 MB each, under
@@ -13,13 +13,17 @@ const DEFAULT_CACHE_BYTE_BUDGET: usize = 512 << 20;
 pub(in crate::app) struct DecodedCacheEntry {
     pub(in crate::app) path: PathBuf,
     pub(in crate::app) frame_index: u32,
-    pub(in crate::app) frame: DecodedFrame,
+    /// The decoded frame, or why it cannot be shown.
+    pub(in crate::app) frame: Result<DecodedFrame, UndisplayableFrame>,
     pub(in crate::app) metadata: DicomMetadata,
 }
 
 /// Small most-recently-used cache of decoded frames + metadata, so navigating
 /// back to a slice (or looping/ping-ponging in autoplay) skips the open+decode
-/// entirely instead of re-reading and re-decompressing the file each time.
+/// entirely instead of re-reading and re-decompressing the file each time. A
+/// frame that cannot be shown is kept with its reason, so returning to it does
+/// not read the file again either, unless its file could not be read whole:
+/// that file may still be being copied, and is read again on the next visit.
 /// Bounded by entry count and by the bytes the entries keep; the newest entry,
 /// the one on screen, is kept even when it alone exceeds the byte budget.
 pub(in crate::app) struct DecodedCache {
@@ -77,8 +81,12 @@ impl DecodedCache {
         if let Some(position) = self.position(&entry.path, entry.frame_index) {
             self.entries.remove(position);
         }
+        if matches!(entry.frame, Err(UndisplayableFrame::Unreadable(_))) {
+            return;
+        }
 
-        let bytes = entry.frame.resident_bytes() + metadata_resident_bytes(&entry.metadata);
+        let frame_bytes = entry.frame.as_ref().map_or(0, DecodedFrame::resident_bytes);
+        let bytes = frame_bytes + metadata_resident_bytes(&entry.metadata);
         self.entries.push((entry, bytes));
 
         while self.entries.len() > self.capacity
@@ -119,7 +127,9 @@ mod tests {
     use super::{
         DEFAULT_CACHE_BYTE_BUDGET, DEFAULT_CACHE_CAPACITY, DecodedCache, DecodedCacheEntry,
     };
-    use crate::dicom::{DicomMetadata, MetadataItem, MetadataItemKind, monochrome_test_frame};
+    use crate::dicom::{
+        DicomMetadata, MetadataItem, MetadataItemKind, UndisplayableFrame, monochrome_test_frame,
+    };
 
     /// 10 x 10 16-bit pixels at 10 bytes each (sample plus f64 probe value).
     const SMALL_FRAME_BYTES: usize = 1_000;
@@ -128,7 +138,7 @@ mod tests {
         DecodedCacheEntry {
             path: PathBuf::from(name),
             frame_index: 0,
-            frame: monochrome_test_frame(rows, columns),
+            frame: Ok(monochrome_test_frame(rows, columns)),
             metadata: DicomMetadata {
                 curated_items: Vec::new(),
                 all_items: Vec::new(),
@@ -271,6 +281,24 @@ mod tests {
         }
 
         assert_eq!(cached_names(&cache, &["a", "b", "c"]), ["c"]);
+    }
+
+    /// A frame whose file could not be read whole is not kept, and leaves no
+    /// older copy behind, so the next visit reads the file again; a frame that
+    /// cannot be decoded from a file read whole is kept with its reason.
+    #[test]
+    fn frames_of_files_not_read_whole_are_not_kept() {
+        let mut cache = DecodedCache::default();
+        cache.insert(small_entry("a"));
+        let mut unreadable = small_entry("a");
+        unreadable.frame = Err(UndisplayableFrame::Unreadable("cut short".to_owned()));
+        let mut video = small_entry("video");
+        video.frame = Err(UndisplayableFrame::Video("H.264"));
+
+        cache.insert(unreadable);
+        cache.insert(video);
+
+        assert_eq!(cached_names(&cache, &["a", "video"]), ["video"]);
     }
 
     /// Scrolling back and forth through a CT series must stay cached: a full

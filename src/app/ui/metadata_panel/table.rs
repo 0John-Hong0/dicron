@@ -59,9 +59,13 @@ pub(super) fn show(
                 let widths = ColumnWidths::for_available_width(ui.available_width());
                 let stride = ROW_HEIGHT + ROW_GAP;
                 // Each cell's widgets follow its row's item (see row_cell), wrapped in a
-                // scope that follows the screen slot to keep egui's rect/ID check quiet.
+                // scope that follows the screen slot to keep egui's rect/ID check quiet
+                // (see slot_cell). A cell's slot is its row's place on screen: its index
+                // less `anchor`, the index of the row at the top of the view. Near the
+                // end of the list `range` starts rows earlier, so the anchor is measured
+                // from where `range` is drawn.
                 let anchor = range.start as i64
-                    + ((ui.max_rect().top() - ui.clip_rect().top()) / stride).floor() as i64;
+                    + ((ui.clip_rect().top() - ui.max_rect().top()) / stride).floor() as i64;
                 egui::Grid::new("dicom_metadata_table_grid")
                     .num_columns(3)
                     .striped(true)
@@ -71,13 +75,15 @@ pub(super) fn show(
                     .start_row(range.start)
                     .show(ui, |ui| {
                         for index in range {
+                            let slot = index as i64 - anchor;
                             if index == 0 {
-                                header_cell(ui, widths.tag, "Tag ID");
-                                header_cell(ui, widths.description, "Description");
-                                header_cell(ui, widths.value, "Value");
+                                slot_cell(ui, slot, 0, |ui| header_cell(ui, widths.tag, "Tag ID"));
+                                slot_cell(ui, slot, 1, |ui| {
+                                    header_cell(ui, widths.description, "Description");
+                                });
+                                slot_cell(ui, slot, 2, |ui| header_cell(ui, widths.value, "Value"));
                             } else {
                                 let row = &rows[index - 1];
-                                let slot = index as i64 - anchor;
                                 row_cell(ui, slot, row.item, 0, |ui| {
                                     cell(
                                         ui,
@@ -121,10 +127,6 @@ pub(super) fn show(
 /// on the next slice. The path alone is not enough: a file can repeat an
 /// element, such as a File Meta element inside its data set, and both rows then
 /// share a path.
-///
-/// The cell is wrapped in a scope keyed by its screen slot. egui's debug check
-/// flags a rect that changes id between passes, and the slot id that stays at
-/// the same rect tells it that rows only scrolled past.
 fn row_cell(
     ui: &mut egui::Ui,
     slot: i64,
@@ -132,17 +134,25 @@ fn row_cell(
     column: usize,
     add_contents: impl FnOnce(&mut egui::Ui),
 ) {
-    let table_id = ui.id();
     let row_key = (item.path.as_str(), item.occurrence);
-    ui.scope_builder(
-        egui::UiBuilder::new().id(table_id.with(("metadata_cell", slot, column))),
-        |ui| {
-            ui.scope_builder(
-                egui::UiBuilder::new().id(table_id.with(("metadata_row_cell", row_key, column))),
-                add_contents,
-            );
-        },
-    );
+    let row_id = ui.id().with(("metadata_row_cell", row_key, column));
+    slot_cell(ui, slot, column, |ui| {
+        ui.scope_builder(egui::UiBuilder::new().id(row_id), add_contents);
+    });
+}
+
+/// Shows one cell, of a row or of the header, in a scope keyed by its screen
+/// slot. egui's debug check flags a rect that changes id between passes, and
+/// the slot id that stays at the same rect tells it that other rows only took
+/// the place of the ones drawn there before.
+fn slot_cell(
+    ui: &mut egui::Ui,
+    slot: i64,
+    column: usize,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    let slot_id = ui.id().with(("metadata_cell", slot, column));
+    ui.scope_builder(egui::UiBuilder::new().id(slot_id), add_contents);
 }
 
 fn header_cell(ui: &mut egui::Ui, width: f32, text: &str) {
@@ -499,6 +509,158 @@ mod tests {
                         if rect.stroke.color == egui::Color32::RED && rect.stroke.width == 2.0)
             })
             .count()
+    }
+
+    /// "Unaligned" marks egui paints in debug builds on a widget rect off the
+    /// pixel grid.
+    #[cfg(debug_assertions)]
+    fn unaligned_warnings(output: &egui::FullOutput) -> usize {
+        texts(output)
+            .iter()
+            .filter(|(text, _)| text == "Unaligned")
+            .count()
+    }
+
+    /// Control: egui marks a ui whose rect is off the pixel grid.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn unaligned_detector_sees_egui_mark() {
+        let context = egui::Context::default();
+        let output = context.run_ui(egui::RawInput::default(), |ui| {
+            ui.scope(|ui| {
+                ui.expand_to_include_rect(egui::Rect::from_min_size(
+                    egui::pos2(10.3, 10.0),
+                    egui::vec2(5.0, 5.0),
+                ));
+            });
+        });
+
+        assert_eq!(unaligned_warnings(&output), 1);
+    }
+
+    /// Draws the table showing each list in `lists` with `queries` typed in
+    /// turn, three frames each, and returns the debug outlines of every frame:
+    /// changed ids, then unaligned rects.
+    #[cfg(debug_assertions)]
+    fn debug_outlines_while_rows_change(
+        context: &egui::Context,
+        lists: &[&[MetadataItem]],
+        expanded: &mut HashSet<String>,
+        queries: &[&str],
+    ) -> Vec<(usize, usize)> {
+        let mut outlines = Vec::new();
+        for items in lists {
+            for query in queries {
+                for _ in 0..3 {
+                    let output = frame(context, items, expanded, query, Vec::new());
+                    outlines.push((id_change_warnings(&output), unaligned_warnings(&output)));
+                }
+            }
+        }
+        outlines
+    }
+
+    /// Show all tags swaps the list under a scrolled table, here scrolled to
+    /// the end of the short curated list. Every cell keeps the id of its
+    /// screen slot, so egui sees no rect change its id.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn switching_between_curated_and_all_tags_while_scrolled_raises_no_debug_outlines() {
+        let context = egui::Context::default();
+        let curated: Vec<_> = (0..14)
+            .map(|index| {
+                MetadataItem::new(
+                    format!("(0010,{index:04X})"),
+                    "Curated".to_owned(),
+                    format!("Curated{index:02}"),
+                )
+            })
+            .collect();
+        let all = numbered_items(200);
+        let mut expanded = HashSet::new();
+        frame(&context, &curated, &mut expanded, "", Vec::new());
+        let scrolled = scroll_rows(&context, &curated, &mut expanded, 20.0, 16)
+            .pop()
+            .unwrap();
+        assert!(texts(&scrolled).iter().any(|(text, _)| text == "Curated13"));
+        assert!(!texts(&scrolled).iter().any(|(text, _)| text == "Curated00"));
+
+        let outlines = debug_outlines_while_rows_change(
+            &context,
+            &[&all, &curated, &all, &curated],
+            &mut expanded,
+            &[""],
+        );
+
+        assert_eq!(outlines, vec![(0, 0); outlines.len()]);
+    }
+
+    /// Typing a search narrows the rows of a scrolled table until they fit,
+    /// and erasing it brings them back.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn typing_a_search_while_scrolled_raises_no_debug_outlines() {
+        let context = egui::Context::default();
+        let items = numbered_items(200);
+        let mut expanded = HashSet::new();
+        frame(&context, &items, &mut expanded, "", Vec::new());
+        let scrolled = scroll_rows(&context, &items, &mut expanded, 3.0, 16)
+            .pop()
+            .unwrap();
+        assert!(!texts(&scrolled).iter().any(|(text, _)| text == "Value000"));
+
+        let outlines = debug_outlines_while_rows_change(
+            &context,
+            &[&items],
+            &mut expanded,
+            &[
+                "v", "va", "value", "value1", "value19", "value1", "value", "",
+            ],
+        );
+
+        assert_eq!(outlines, vec![(0, 0); outlines.len()]);
+    }
+
+    /// Expand all and Collapse all add and remove rows at the end of a table
+    /// scrolled to its last row.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn expanding_and_collapsing_all_at_the_end_of_the_table_raises_no_debug_outlines() {
+        let context = egui::Context::default();
+        let mut items = numbered_items(14);
+        items.extend(super::super::tree::tests::fixture());
+        let mut expanded = HashSet::new();
+        frame(&context, &items, &mut expanded, "", Vec::new());
+        let scrolled = scroll_rows(&context, &items, &mut expanded, 20.0, 16)
+            .pop()
+            .unwrap();
+        assert!(texts(&scrolled).iter().any(|(text, _)| text == "Unrelated"));
+        assert!(!texts(&scrolled).iter().any(|(text, _)| text == "Value000"));
+
+        let mut outlines = Vec::new();
+        for _ in 0..2 {
+            super::super::tree::expand_all(&items, &mut expanded);
+            outlines.extend(debug_outlines_while_rows_change(
+                &context,
+                &[&items],
+                &mut expanded,
+                &[""],
+            ));
+            assert!(
+                texts(&frame(&context, &items, &mut expanded, "", Vec::new()))
+                    .iter()
+                    .any(|(text, _)| text == "Item 1")
+            );
+            expanded.clear();
+            outlines.extend(debug_outlines_while_rows_change(
+                &context,
+                &[&items],
+                &mut expanded,
+                &[""],
+            ));
+        }
+
+        assert_eq!(outlines, vec![(0, 0); outlines.len()]);
     }
 
     fn copied_texts(output: &egui::FullOutput) -> Vec<&str> {

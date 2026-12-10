@@ -6,6 +6,15 @@ This project uses semantic versioning while it remains practical for a small des
 
 ## [Unreleased]
 
+- Search the DICOM tree by patient, study, or series details, or by filename in the file list.
+  Matching rows open during search and return to their previous state when the search is cleared.
+- Collapse the image viewer using either side panel's resize rail to browse DICOM tags without
+  decoding each selected image. Drag the rail back to restore the viewer.
+- Show DICOM tags while the image decodes and explain when the pixels cannot be displayed.
+  Recover the readable tags when the pixel data is truncated.
+- Keep image shortcuts working when a button has keyboard focus, keep DICOM tag selections tied
+  to their rows, and show the error banner's dismiss symbol.
+
 ## [0.7.0] - 2026-11-11
 
 - Build Debian packages on Ubuntu 20.04 and reject binaries that require glibc newer than 2.31.

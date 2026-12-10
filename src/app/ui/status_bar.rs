@@ -104,7 +104,7 @@ pub(super) fn show_error_status(ui: &mut egui::Ui, error_message: Option<&str>) 
     ui.separator();
     let mut dismiss = false;
     ui.horizontal(|ui| {
-        if ui.button("✕").on_hover_text("Dismiss error").clicked() {
+        if ui.button("×").on_hover_text("Dismiss error").clicked() {
             dismiss = true;
         }
 
@@ -167,7 +167,47 @@ fn format_duration(duration: Duration) -> String {
 mod tests {
     use std::time::Duration;
 
-    use super::format_duration;
+    use eframe::egui;
+
+    use super::{format_duration, show_error_status};
+
+    #[test]
+    fn clicking_the_error_dismiss_button_dismisses_the_error() {
+        let context = egui::Context::default();
+        let show = |events| {
+            let mut dismissed = false;
+            let output = context.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| dismissed = show_error_status(ui, Some("Could not open the file.")),
+            );
+            (output, dismissed)
+        };
+
+        let (output, dismissed) = show(Vec::new());
+        assert!(!dismissed);
+        let button = output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.text() == "×" => {
+                    Some(text.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .expect("the dismiss button is labelled ×");
+        let press = |pressed| egui::Event::PointerButton {
+            pos: button,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+
+        assert!(!show(vec![egui::Event::PointerMoved(button), press(true)]).1);
+        assert!(show(vec![press(false)]).1);
+    }
 
     #[test]
     fn format_duration_rolls_over_to_hours() {

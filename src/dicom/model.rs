@@ -8,9 +8,14 @@ pub(crate) struct DicomIndex {
     pub(crate) total_file_count: usize,
 }
 
+// The `search_text` fields hold the lower-case text the DICOM tree filter matches. They are built
+// once with the index, so filtering the tree on every frame only compares strings.
+
 #[derive(Clone)]
 pub(crate) struct PatientGroup {
     pub(crate) display_name: String,
+    /// Patient name and ID.
+    pub(crate) search_text: String,
     pub(crate) studies: Vec<StudyGroup>,
 }
 
@@ -19,6 +24,8 @@ pub(crate) struct StudyGroup {
     pub(crate) display_name: String,
     pub(crate) study_date: Option<String>,
     pub(crate) study_time: Option<String>,
+    /// Study description and date.
+    pub(crate) search_text: String,
     pub(crate) series_groups: Vec<SeriesGroup>,
 }
 
@@ -28,7 +35,11 @@ pub(crate) struct SeriesGroup {
     pub(crate) series_description: Option<String>,
     pub(crate) series_number: Option<i32>,
     pub(crate) modality: Option<String>,
+    /// Modality, series description and series number.
+    pub(crate) search_text: String,
     pub(crate) slices: Vec<SliceItem>,
+    /// Lower-case file name of each slice, in `slices` order.
+    pub(crate) slice_file_names: Vec<String>,
 }
 
 #[derive(Clone)]
