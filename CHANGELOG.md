@@ -22,6 +22,9 @@ This project uses semantic versioning while it remains practical for a small des
 - Show the image dimensions in the 2D viewer's lower-left overlay.
 - Copy or save the displayed 2D or 3D view from the Export menu, or export the 2D image at its
   own scale with the current window/level and orientation. Files can be saved as PNG or JPEG.
+- Display single- and multi-frame DICOM images encoded with JPEG XL Lossless, JPEG XL JPEG
+  Recompression, or JPEG XL. Preserve the stored sample precision and reject frames whose
+  dimensions, channel count, or bit depth disagree with the DICOM attributes.
 
 ## [0.7.0] - 2026-11-11
 
