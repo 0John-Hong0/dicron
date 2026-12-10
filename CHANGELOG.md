@@ -6,6 +6,8 @@ This project uses semantic versioning while it remains practical for a small des
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-10
+
 - Search the DICOM tree by patient, study, or series details, or by filename in the file list.
   Matching rows open during search and return to their previous state when the search is cleared.
 - Collapse the image viewer using either side panel's resize rail to browse DICOM tags without
