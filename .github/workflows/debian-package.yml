@@ -5,6 +5,7 @@ on:
     paths:
       - .github/workflows/debian-package.yml
       - .github/workflows/release.yml
+      - packaging/linux/**
       - scripts/build-deb.sh
 
 permissions:
@@ -42,4 +43,11 @@ jobs:
         run: bash scripts/build-deb.sh
 
       - name: Inspect Debian package
-        run: dpkg-deb --info target/debian/*.deb
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y appstream desktop-file-utils
+          dpkg-deb --info target/debian/*.deb
+          package_root="$(mktemp -d)"
+          dpkg-deb --extract target/debian/*.deb "$package_root"
+          desktop-file-validate "$package_root/usr/share/applications/dicron.desktop"
+          appstreamcli validate --no-net "$package_root/usr/share/metainfo/com._0john_hong0.dicron.metainfo.xml"

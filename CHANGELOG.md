@@ -27,6 +27,8 @@ This project uses semantic versioning while it remains practical for a small des
   dimensions, channel count, or bit depth disagree with the DICOM attributes.
 - Play MPEG-2, H.264, and HEVC DICOM videos using FFmpeg from PATH. The viewer lists video
   frames and uses the video's frame rate for cine playback.
+- Add Dicron to the **Open With** menu for DICOM files on Linux. Debian and Arch packages now
+  include AppStream metadata, and file managers can pass multiple selected files to Dicron.
 
 ## [0.7.0] - 2026-11-11
 

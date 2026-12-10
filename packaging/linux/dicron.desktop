@@ -2,8 +2,9 @@
 Type=Application
 Name=Dicron
 Comment=Simple DICOM viewer
-Exec=dicron
+Exec=dicron %F
 Icon=dicron
 Terminal=false
 Categories=Graphics;Viewer;
+MimeType=application/dicom;
 StartupNotify=true

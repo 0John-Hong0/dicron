@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Copyright 2026 0John-Hong0 -->
+<component type="desktop-application">
+  <id>com._0john_hong0.dicron</id>
+  <metadata_license>FSFAP</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+
+  <name>Dicron</name>
+  <summary>Simple DICOM viewer</summary>
+  <developer id="com._0john_hong0">
+    <name>0John-Hong0</name>
+  </developer>
+
+  <description>
+    <p>
+      Dicron is a native desktop viewer for quickly opening local DICOM files and folders,
+      browsing studies, inspecting metadata, and adjusting window/level.
+    </p>
+    <ul>
+      <li>Open individual DICOM files or scan folders recursively, or drag them onto the viewer.</li>
+      <li>Browse studies as series cards with thumbnails, or as the full Patient / Study / Series / Slice file tree.</li>
+      <li>View single-frame and multi-frame images and autoplay image stacks.</li>
+      <li>Adjust window center and width interactively or apply common window presets.</li>
+      <li>Reconstruct a series into three-plane MPR, thick-slab MIP, and GPU volume rendering views.</li>
+      <li>Inspect curated DICOM tags or search across all loaded tags.</li>
+    </ul>
+    <p>Dicron is not a diagnostic medical device. Do not use it for clinical decisions.</p>
+  </description>
+
+  <launchable type="desktop-id">dicron.desktop</launchable>
+
+  <url type="homepage">https://dicron.0john-hong0.com/</url>
+  <url type="bugtracker">https://github.com/0John-Hong0/dicron/issues</url>
+  <url type="vcs-browser">https://github.com/0John-Hong0/dicron</url>
+
+  <screenshots>
+    <screenshot type="default">
+      <caption>A CT slice with the series previews and the DICOM tag table</caption>
+      <image>https://dicron.0john-hong0.com/assets/screens/viewer-dark.webp</image>
+    </screenshot>
+    <screenshot>
+      <caption>The Bone window preset applied to a CT slice</caption>
+      <image>https://dicron.0john-hong0.com/assets/screens/bone-preset.webp</image>
+    </screenshot>
+    <screenshot>
+      <caption>The DICOM tree listing each slice filename of a series</caption>
+      <image>https://dicron.0john-hong0.com/assets/screens/file-list.webp</image>
+    </screenshot>
+    <screenshot>
+      <caption>DICOM tags filtered by a search</caption>
+      <image>https://dicron.0john-hong0.com/assets/screens/tag-search.webp</image>
+    </screenshot>
+  </screenshots>
+
+  <content_rating type="oars-1.1"/>
+</component>

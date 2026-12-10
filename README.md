@@ -43,6 +43,9 @@ You can also open one or more paths when launching Dicron from a terminal:
 dicron /path/to/dicom-or-folder
 ```
 
+With the Debian and Arch Linux packages, file managers also offer Dicron under **Open With** for
+DICOM files.
+
 Viewer controls:
 
 - **Arrow keys** or **mouse wheel**: move through slices.
