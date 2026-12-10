@@ -1,4 +1,4 @@
-//! Scan/image-loading progress and dismissible warning/error status rendering.
+//! Scan/image-loading progress and dismissible notice, warning and error status rendering.
 
 use std::time::{Duration, Instant};
 
@@ -97,19 +97,39 @@ pub(super) fn show_volume_build_status(
 }
 
 pub(super) fn show_error_status(ui: &mut egui::Ui, error_message: Option<&str>) -> bool {
-    let Some(error_message) = error_message else {
+    show_dismissible_status(ui, error_message, egui::Color32::RED, "Dismiss error")
+}
+
+/// The confirmation of a finished action, such as an export. Returns whether
+/// it was dismissed.
+pub(super) fn show_notice_status(ui: &mut egui::Ui, notice: Option<&str>) -> bool {
+    let color = if ui.visuals().dark_mode {
+        egui::Color32::LIGHT_GREEN
+    } else {
+        egui::Color32::DARK_GREEN
+    };
+    show_dismissible_status(ui, notice, color, "Dismiss")
+}
+
+fn show_dismissible_status(
+    ui: &mut egui::Ui,
+    message: Option<&str>,
+    color: egui::Color32,
+    dismiss_help: &str,
+) -> bool {
+    let Some(message) = message else {
         return false;
     };
 
     ui.separator();
     let mut dismiss = false;
     ui.horizontal(|ui| {
-        if ui.button("×").on_hover_text("Dismiss error").clicked() {
+        if ui.button("×").on_hover_text(dismiss_help).clicked() {
             dismiss = true;
         }
 
         if !dismiss {
-            ui.colored_label(egui::Color32::RED, error_message);
+            ui.colored_label(color, message);
         }
     });
 

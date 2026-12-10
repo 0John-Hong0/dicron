@@ -64,6 +64,10 @@ or select **Angle** and click three points with the vertex second. Lengths use m
 the image has usable Pixel Spacing and pixels otherwise. Measurements stay with each frame
 until you open another file or folder.
 
+Use **Export** to copy the displayed 2D or 3D view or save it as PNG or JPEG. In 2D, use
+**Copy image** or **Save image** to export the image independently of the viewer size, with its
+window/level, pixel proportions, overlay plane, and orientation applied.
+
 3D views:
 
 Select a grayscale series, choose **3D** at the left of the viewer controls, and pick **MPR**, **MIP**, or

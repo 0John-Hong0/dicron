@@ -1141,19 +1141,8 @@ impl DicronApp {
     }
 
     pub(in crate::app) fn refresh_dicom_texture(&mut self, context: &egui::Context) {
-        let Some((path, frame_index)) = self.current_frame_key.clone() else {
+        let Some(rendered) = self.render_shown_frame() else {
             return;
-        };
-        let effective_window = self.effective_window();
-        let rendered = {
-            let Some(Ok(frame)) = self
-                .decoded_cache
-                .get(&path, frame_index)
-                .map(|entry| &entry.frame)
-            else {
-                return;
-            };
-            render_frame(frame, effective_window)
         };
 
         match rendered {
@@ -1168,6 +1157,23 @@ impl DicronApp {
                 self.error_message = Some(format!("Failed to refresh DICOM: {error:#}"));
             }
         }
+    }
+
+    /// The frame on screen rendered at its own size with the window it is
+    /// shown with; `None` when no frame is shown or it has left the cache.
+    pub(in crate::app) fn render_shown_frame(
+        &mut self,
+    ) -> Option<anyhow::Result<crate::dicom::DisplayPixels>> {
+        let effective_window = self.effective_window();
+        let (path, frame_index) = self.current_frame_key.as_ref()?;
+        let frame = self
+            .decoded_cache
+            .get(path, *frame_index)?
+            .frame
+            .as_ref()
+            .ok()?;
+
+        Some(render_frame(frame, effective_window))
     }
 }
 
