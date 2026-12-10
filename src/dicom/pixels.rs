@@ -16,6 +16,8 @@ use dicom_pixeldata::{
     PixelRepresentation, VoiLutFunction, VoiLutOption, WindowLevel, WindowLevelTransform,
 };
 use dicom_transfer_syntax_registry::TransferSyntaxRegistry;
+use jxl_oxide::image::BitDepth;
+use jxl_oxide::{ExtraChannelType, InitializeResult, JxlImage};
 
 use super::jpeg_extended;
 use super::metadata::{DicomMetadata, extract_dicom_metadata};
@@ -215,8 +217,6 @@ pub(crate) struct DicomFile {
 pub(crate) enum UndisplayableFrame {
     /// Video, named by its codec: Dicron decodes no video.
     Video(&'static str),
-    /// JPEG XL, which this build has no decoder for.
-    JpegXl,
     /// Pixel data that contradicts itself, its attributes or the file, with
     /// the error.
     Damaged(String),
@@ -251,7 +251,7 @@ impl UndisplayableFrame {
     /// The error behind the reason, for a frame that was tried.
     pub(crate) fn detail(&self) -> Option<&str> {
         match self {
-            Self::Video(_) | Self::JpegXl => None,
+            Self::Video(_) => None,
             Self::Damaged(error)
             | Self::Unsupported { error, .. }
             | Self::DecodeFailed(error)
@@ -267,7 +267,6 @@ impl std::fmt::Display for UndisplayableFrame {
                 formatter,
                 "{codec} video can't be displayed. Dicron shows its tags only."
             ),
-            Self::JpegXl => formatter.write_str("JPEG XL images can't be displayed yet."),
             Self::Damaged(_) | Self::Unreadable(_) => {
                 formatter.write_str("This image seems to be damaged, so it can't be displayed.")
             }
@@ -397,12 +396,6 @@ impl DicomFile {
         let transfer_syntax = self.object.meta().transfer_syntax();
         if let Some(codec) = video_codec(transfer_syntax) {
             return Err(UndisplayableFrame::Video(codec));
-        }
-        if matches!(
-            transfer_syntax,
-            uids::JPEGXL_LOSSLESS | uids::JPEGXLJPEG_RECOMPRESSION | uids::JPEGXL
-        ) {
-            return Err(UndisplayableFrame::JpegXl);
         }
         if let Some(error) = &self.read_error {
             return Err(UndisplayableFrame::Unreadable(error.clone()));
@@ -802,6 +795,9 @@ fn codestream_size_reader(transfer_syntax: &str) -> Option<CodestreamSizeReader>
         | uids::HTJ2K_LOSSLESS
         | uids::HTJ2K_LOSSLESS_RPCL
         | uids::HTJ2K => Some(jpeg2000_frame_size),
+        uids::JPEGXL_LOSSLESS | uids::JPEGXLJPEG_RECOMPRESSION | uids::JPEGXL => {
+            Some(jpeg_xl_frame_size)
+        }
         _ => None,
     }
 }
@@ -880,6 +876,59 @@ fn jp2_codestream(file: &[u8]) -> Option<&[u8]> {
         }
         rest = rest.get(length..)?;
     }
+}
+
+/// The frame size in a JPEG XL codestream's header, as the decoder writes the
+/// frame: turned by the image's orientation, with its colour channels and any
+/// alpha or black channel as samples.
+fn jpeg_xl_frame_size(stream: &[u8]) -> Option<CodestreamSize> {
+    jpeg_xl_header(stream).map(|header| header.size)
+}
+
+/// What a JPEG XL codestream's header says about the frame its decoder writes.
+struct JpegXlHeader {
+    size: CodestreamSize,
+    /// Bits of each colour sample.
+    bits_per_sample: u32,
+    float_samples: bool,
+}
+
+/// The image header of a JPEG XL stream, bare or in a container, as jxl-oxide
+/// reads it. Reading the header decodes nothing and allocates nothing for the
+/// image, however large it claims to be. `None` when the stream does not hold
+/// a whole header.
+fn jpeg_xl_header(stream: &[u8]) -> Option<JpegXlHeader> {
+    let mut image = JxlImage::builder().build_uninit();
+    image.feed_bytes(stream).ok()?;
+    let InitializeResult::Initialized(image) = image.try_init().ok()? else {
+        return None;
+    };
+    let metadata = &image.image_header().metadata;
+    let (bits_per_sample, float_samples) = match metadata.bit_depth {
+        BitDepth::IntegerSample { bits_per_sample } => (bits_per_sample, false),
+        BitDepth::FloatSample {
+            bits_per_sample, ..
+        } => (bits_per_sample, true),
+    };
+    // The decoder writes the first alpha and, for CMYK, the first black
+    // channel as samples of their own, and no other extra channel.
+    let has_channel = |wanted: fn(&ExtraChannelType) -> bool| {
+        metadata.ec_info.iter().any(|channel| wanted(&channel.ty))
+    };
+    let alpha = has_channel(|ty| matches!(ty, ExtraChannelType::Alpha { .. }));
+    let black = has_channel(|ty| matches!(ty, ExtraChannelType::Black));
+    let colour_samples: u16 = if metadata.grayscale() { 1 } else { 3 };
+
+    Some(JpegXlHeader {
+        size: CodestreamSize {
+            // The size with the image's orientation applied.
+            rows: image.height(),
+            columns: image.width(),
+            components: colour_samples + u16::from(alpha) + u16::from(black),
+        },
+        bits_per_sample,
+        float_samples,
+    })
 }
 
 /// Rebuild one decoded frame as native pixel data, retaining shared attributes
@@ -1201,6 +1250,108 @@ fn unpack_rle_segment<'a>(
     Some(())
 }
 
+/// Decode a JPEG XL frame, whose size the frame header check has compared
+/// with the attributes, and rebuild it as native pixel data of the integer
+/// samples its codestream stores.
+///
+/// This calls jxl-oxide directly instead of going through dicom-rs, because
+/// dicom-rs's own JPEG XL support is broken in 0.10.1: its decoder is only
+/// registered with the `jpegxl` feature (which also pulls in an encoder), not
+/// with `jxl-oxide` as its documentation says, and it hands back samples of
+/// codestreams with fewer bits than BitsAllocated, such as 12-bit ones,
+/// stretched to the full 16-bit range.
+fn jpeg_xl_frame(
+    object: &DefaultDicomObject,
+    frame: u32,
+    layout: FrameLayout,
+) -> Result<DefaultDicomObject> {
+    ensure!(
+        matches!(layout.bits_allocated, 8 | 16),
+        unsupported(
+            Some(&format!(
+                "JPEG XL, {} bits allocated",
+                layout.bits_allocated
+            )),
+            format!(
+                "JPEG XL images with {} bits allocated are not supported",
+                layout.bits_allocated
+            )
+        )
+    );
+    let missing = || damaged("the compressed pixel data is damaged: its frame header is missing");
+    let codestream = object.frame_pixel_data(frame).with_context(missing)?;
+    let header = jpeg_xl_header(&codestream).with_context(missing)?;
+    ensure!(
+        !header.float_samples && header.bits_per_sample <= u32::from(layout.bits_allocated),
+        damaged(format!(
+            "the compressed pixel data is damaged: its frame header describes {}-bit {} \
+             samples, where the attributes allocate {} bits",
+            header.bits_per_sample,
+            if header.float_samples {
+                "floating-point"
+            } else {
+                "integer"
+            },
+            layout.bits_allocated
+        ))
+    );
+    // The decoder failing on a stream whose header agrees with the attributes
+    // found the stream damaged, as a codec behind dicom-pixeldata does.
+    let render = JxlImage::builder()
+        .read(&*codestream)
+        .and_then(|image| image.render_frame(0))
+        .map_err(anyhow::Error::from_boxed)
+        .with_context(|| {
+            damaged(format!(
+                "could not decode DICOM pixel data frame {}",
+                frame + 1
+            ))
+        })?;
+    let mut stream = render.stream();
+    ensure!(
+        (stream.width(), stream.height(), stream.channels())
+            == (
+                layout.columns.into(),
+                layout.rows.into(),
+                layout.samples_per_pixel.into()
+            ),
+        damaged(format!(
+            "the compressed pixel data is damaged: frame {} decodes to {} x {} pixels of {} \
+             samples, where the attributes describe {} x {} pixels of {}",
+            frame + 1,
+            stream.width(),
+            stream.height(),
+            stream.channels(),
+            layout.columns,
+            layout.rows,
+            layout.samples_per_pixel
+        ))
+    );
+    // The decoder gives every sample as a fraction of the largest value of
+    // its bits per sample, so a 12-bit sample of 4095 is 1.0. Written as 16
+    // bits it would be 65535: each sample is scaled to its stored value.
+    let maximum = ((1_u32 << header.bits_per_sample) - 1) as f32;
+    let mut row = vec![0_f32; usize::from(layout.columns) * usize::from(layout.samples_per_pixel)];
+    let mut samples = Vec::with_capacity(layout.frame_bytes() as usize);
+    for _ in 0..layout.rows {
+        stream.write_to_buffer(&mut row);
+        for &fraction in &row {
+            let sample = (fraction * maximum).round().clamp(0.0, maximum) as u16;
+            if layout.bits_allocated == 16 {
+                samples.extend_from_slice(&sample.to_le_bytes());
+            } else {
+                samples.push(sample as u8);
+            }
+        }
+    }
+    // Colour comes out as RGB, whatever colour space it was stored in.
+    if layout.samples_per_pixel == 3 {
+        rgb_decoding_copy(object, frame, VR::OB, PrimitiveValue::from(samples))
+    } else {
+        single_frame_decoding_copy(object, frame, VR::OB, PrimitiveValue::from(samples))
+    }
+}
+
 fn decode_frame(dicom_object: &DefaultDicomObject, frame_index: u32) -> Result<DecodedFrame> {
     let decoded = decode_pixel_frame(dicom_object, frame_index)?.to_owned();
 
@@ -1413,6 +1564,14 @@ fn decode_pixel_frame_inner(
         {
             ybr_by_plane = jpeg_ls_samples_by_plane(&stream)?;
         }
+    }
+    if matches!(
+        transfer_syntax,
+        uids::JPEGXL_LOSSLESS | uids::JPEGXLJPEG_RECOMPRESSION | uids::JPEGXL
+    ) {
+        let layout = layout.context("compressed pixel data is not encapsulated")?;
+        let native = jpeg_xl_frame(object, frame, layout)?;
+        return Ok(native.decode_pixel_data_frame(0)?.to_owned());
     }
     // RLE and Deflated Image Frame Compression store one fragment per frame.
     if single_fragment_codec {
@@ -4251,17 +4410,402 @@ mod tests {
         );
     }
 
-    /// JPEG XL decoders size their output from the codestream too, but this
-    /// build has no decoder for it, so it needs no frame header check.
+    /// 5 x 3 8-bit grayscale pixels holding `index * 17`, as cjxl 0.13 wrote
+    /// them from a PGM, losslessly (`cjxl -d 0 -e 7`): a bare codestream.
+    const JPEG_XL_GREY_8: [u8; 36] = [
+        0xFF, 0x0A, 0x10, 0x50, 0x10, 0x14, 0x17, 0x02, 0x08, 0x00, 0x01, 0x00, 0x58, 0x00, 0x4B,
+        0x18, 0x8B, 0x15, 0xC2, 0x01, 0x63, 0xDC, 0xE6, 0x3C, 0x21, 0x08, 0x82, 0x38, 0x87, 0x43,
+        0xA7, 0xC8, 0x11, 0x35, 0xCF, 0x04,
+    ];
+
+    /// The same 5 x 3 pixels holding `255 - index * 17`.
+    const JPEG_XL_GREY_8_INVERTED: [u8; 42] = [
+        0xFF, 0x0A, 0x10, 0x50, 0x10, 0x14, 0x17, 0x02, 0x08, 0x00, 0x01, 0x00, 0x70, 0x00, 0x4B,
+        0x18, 0x8B, 0x15, 0x52, 0x5C, 0x16, 0x74, 0x63, 0xF1, 0x98, 0x4C, 0x32, 0x8E, 0x59, 0xC4,
+        0x50, 0x9C, 0xFF, 0x06, 0x2C, 0xA7, 0x93, 0xC6, 0x99, 0x4D, 0x50, 0x09,
+    ];
+
+    /// The 4 x 4 pixels of [`JPEG_XL_GREY_12_SAMPLES`], written the same way
+    /// from a PGM whose maximum value is 4095, so the codestream declares 12
+    /// bits per sample.
+    const JPEG_XL_GREY_12: [u8; 46] = [
+        0xFF, 0x0A, 0x18, 0x10, 0x18, 0x14, 0x17, 0x02, 0x08, 0x00, 0x01, 0x00, 0x80, 0x00, 0x4B,
+        0x18, 0x8B, 0x15, 0xC2, 0x29, 0x38, 0x2F, 0x03, 0xF7, 0xD5, 0x04, 0xC0, 0xF8, 0xBF, 0x5C,
+        0xB1, 0x13, 0xE9, 0x5E, 0x0B, 0xDA, 0x56, 0x11, 0xBA, 0xA6, 0x3B, 0xBE, 0x49, 0x7E, 0x75,
+        0x00,
+    ];
+
+    const JPEG_XL_GREY_12_SAMPLES: [u16; 16] = [
+        0, 1, 2, 3, 4094, 4095, 2048, 2047, 1000, 1001, 3000, 17, 5, 6, 7, 8,
+    ];
+
+    /// The 4 x 2 pixels of [`JPEG_XL_GREY_16_SAMPLES`], from a 16-bit PGM:
+    /// cjxl put the codestream in a container, after a level box.
+    const JPEG_XL_GREY_16: [u8; 87] = [
+        0x00, 0x00, 0x00, 0x0C, 0x4A, 0x58, 0x4C, 0x20, 0x0D, 0x0A, 0x87, 0x0A, 0x00, 0x00, 0x00,
+        0x14, 0x66, 0x74, 0x79, 0x70, 0x6A, 0x78, 0x6C, 0x20, 0x00, 0x00, 0x00, 0x00, 0x6A, 0x78,
+        0x6C, 0x20, 0x00, 0x00, 0x00, 0x09, 0x6A, 0x78, 0x6C, 0x6C, 0x0A, 0x00, 0x00, 0x00, 0x2E,
+        0x6A, 0x78, 0x6C, 0x63, 0xFF, 0x0A, 0x08, 0x70, 0xFC, 0x00, 0xC5, 0x85, 0x08, 0x00, 0x01,
+        0x00, 0x60, 0x00, 0x4B, 0x18, 0x8B, 0x15, 0x42, 0x0A, 0xD8, 0xB8, 0x1E, 0x00, 0xBE, 0xA1,
+        0xE4, 0xFF, 0x8F, 0x00, 0x00, 0x0F, 0x80, 0x58, 0xFE, 0x3D, 0xDD, 0x17,
+    ];
+
+    const JPEG_XL_GREY_16_SAMPLES: [u16; 8] = [0, 1, 65535, 65534, 32768, 32767, 1000, 40000];
+
+    /// 3 x 2 8-bit RGB pixels, [`JPEG_XL_RGB_SAMPLES`], from a PPM.
+    const JPEG_XL_RGB: [u8; 42] = [
+        0xFF, 0x0A, 0x08, 0x40, 0x10, 0x50, 0x5C, 0x08, 0x08, 0x00, 0x01, 0x00, 0x70, 0x00, 0x4B,
+        0x18, 0x8B, 0x15, 0x52, 0x5C, 0xD0, 0xE3, 0x00, 0x00, 0x02, 0x02, 0x20, 0x96, 0x5E, 0x20,
+        0x04, 0x00, 0xFC, 0x4F, 0xF5, 0x24, 0xEA, 0x21, 0xC6, 0x6A, 0x68, 0x04,
+    ];
+
+    const JPEG_XL_RGB_SAMPLES: [u16; 18] = [
+        255, 0, 0, 0, 255, 0, 0, 0, 255, 10, 20, 30, 200, 100, 50, 255, 255, 255,
+    ];
+
+    /// The same RGB pixels with an alpha channel of 128, from a PNG.
+    const JPEG_XL_RGBA: [u8; 63] = [
+        0xFF, 0x0A, 0x08, 0x40, 0xB0, 0x12, 0x08, 0x00, 0x10, 0x00, 0xCC, 0x00, 0x4B, 0x18, 0x8B,
+        0x15, 0x52, 0x5C, 0xDA, 0xEC, 0xB6, 0xF0, 0x8E, 0x08, 0x85, 0x28, 0xEC, 0xEE, 0x83, 0x85,
+        0x95, 0x71, 0x2E, 0x20, 0x06, 0x40, 0x3D, 0x7C, 0x40, 0xE7, 0xFF, 0x45, 0xBD, 0xB1, 0x33,
+        0xFE, 0x69, 0x99, 0xC5, 0xF7, 0xBE, 0xBA, 0x24, 0x5A, 0xA3, 0xE4, 0xD3, 0x37, 0xEC, 0x81,
+        0x94, 0x51, 0x00,
+    ];
+
+    /// A 32 x 16 JPEG of four 16 x 8 blocks, red, green, blue and white, as
+    /// PIL wrote it at quality 95 with 4:2:2 chroma, recompressed without its
+    /// reconstruction data (`cjxl --lossless_jpeg=1
+    /// --allow_jpeg_reconstruction=0`).
+    const JPEG_XL_RECOMPRESSED_BLOCKS: [u8; 156] = [
+        0xFF, 0x0A, 0xC3, 0x41, 0x24, 0xE0, 0x5B, 0x04, 0x10, 0x00, 0x40, 0x02, 0x08, 0x60, 0x08,
+        0x60, 0x08, 0x60, 0xFE, 0xFF, 0x0E, 0x80, 0xC8, 0x13, 0x00, 0x85, 0xC6, 0xC6, 0x6E, 0x00,
+        0x00, 0x00, 0x05, 0x00, 0x00, 0xF0, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10,
+        0xB0, 0x24, 0x51, 0x64, 0x1C, 0x3B, 0x21, 0xCD, 0x1D, 0x06, 0x60, 0x26, 0x05, 0x85, 0xBB,
+        0x70, 0x40, 0x71, 0x8E, 0x8E, 0x31, 0x8A, 0x99, 0xEC, 0xF9, 0x5B, 0xF8, 0xC8, 0x04, 0x14,
+        0x9A, 0xF8, 0x7E, 0x52, 0x88, 0xBB, 0x56, 0x76, 0x05, 0x61, 0xCD, 0x58, 0x2F, 0x5E, 0x94,
+        0xF2, 0x29, 0x8B, 0xFD, 0xD4, 0x8D, 0x0C, 0x00, 0x00, 0x10, 0x3A, 0x01, 0xC4, 0x5C, 0x7A,
+        0x09, 0x00, 0xCC, 0xE4, 0xB9, 0xF3, 0x13, 0xFD, 0x20, 0x14, 0xDA, 0x99, 0xB9, 0x82, 0xEE,
+        0x2F, 0xD9, 0xBA, 0x96, 0x78, 0xAF, 0xF9, 0x10, 0xB4, 0xAD, 0xF9, 0xB4, 0x39, 0x44, 0xA5,
+        0xC7, 0x47, 0xA5, 0xD3, 0xFA, 0x96, 0x1F, 0x43, 0xD5, 0xE7, 0x03, 0x10, 0x02, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x28, 0x49, 0x00,
+    ];
+
+    /// `frames` of `rows` x `columns` x `samples_per_pixel` pixels of
+    /// `bits_allocated` and `bits_stored`, one JPEG XL fragment each.
+    fn jpeg_xl_object(
+        transfer_syntax: &str,
+        (rows, columns, samples_per_pixel): (u16, u16, u16),
+        (bits_allocated, bits_stored): (u16, u16),
+        frames: &[&[u8]],
+    ) -> DefaultDicomObject {
+        use dicom_core::value::PixelFragmentSequence;
+
+        let mut object = compressed_test_object(
+            transfer_syntax,
+            VR::US,
+            rows.into(),
+            columns.into(),
+            bits_allocated,
+            vec![],
+        );
+        set_layout(&mut object, samples_per_pixel);
+        for (tag, value) in [
+            (tags::BITS_STORED, bits_stored),
+            (tags::HIGH_BIT, bits_stored - 1),
+        ] {
+            object.put_element(DataElement::new(tag, VR::US, PrimitiveValue::from(value)));
+        }
+        object.put_element(DataElement::new(
+            tags::NUMBER_OF_FRAMES,
+            VR::IS,
+            PrimitiveValue::from(frames.len().to_string()),
+        ));
+        object.put_element(DataElement::new(
+            tags::PIXEL_DATA,
+            VR::OB,
+            PixelFragmentSequence::new(
+                Vec::<u32>::new(),
+                frames
+                    .iter()
+                    .map(|frame| frame.to_vec())
+                    .collect::<Vec<_>>(),
+            ),
+        ));
+        object
+    }
+
+    /// `codestream` in a JPEG XL container, split after `split` bytes into two
+    /// partial codestream boxes.
+    fn jpeg_xl_container(codestream: &[u8], split: usize) -> Vec<u8> {
+        let mut file = vec![
+            0x00, 0x00, 0x00, 0x0C, b'J', b'X', b'L', b' ', 0x0D, 0x0A, 0x87, 0x0A, 0x00, 0x00,
+            0x00, 0x14, b'f', b't', b'y', b'p', b'j', b'x', b'l', b' ', 0x00, 0x00, 0x00, 0x00,
+            b'j', b'x', b'l', b' ',
+        ];
+        let (first, last) = codestream.split_at(split);
+        // The index of the last part has its high bit set.
+        for (index, part) in [(0_u32, first), (0x8000_0001, last)] {
+            file.extend_from_slice(&(part.len() as u32 + 12).to_be_bytes());
+            file.extend_from_slice(b"jxlp");
+            file.extend_from_slice(&index.to_be_bytes());
+            file.extend_from_slice(part);
+        }
+        file
+    }
+
+    /// The image header of a JPEG XL codestream of `rows` x `columns` 8-bit
+    /// grayscale pixels, with no frame after it: its signature, size header,
+    /// image metadata and transform data.
+    fn jpeg_xl_grey_header(rows: u16, columns: u16) -> Vec<u8> {
+        // Each field as its value and bit count, packed least significant
+        // bit first.
+        let fields = [
+            (0x0AFF, 16),
+            // Size: not in eighths, the height as 1 plus 30 bits, no aspect
+            // ratio, the width as 1 plus 30 bits.
+            (0, 1),
+            (3, 2),
+            (u32::from(rows) - 1, 30),
+            (0, 3),
+            (3, 2),
+            (u32::from(columns) - 1, 30),
+            // Metadata: not all default, no extra fields, 8-bit integer
+            // samples, 16-bit buffers, no extra channels, not XYB.
+            (0, 1),
+            (0, 1),
+            (0, 1),
+            (0, 2),
+            (1, 1),
+            (0, 2),
+            (0, 1),
+            // Colour encoding: not all default, no ICC profile, grey, D65
+            // white point, the sRGB transfer function as an enumeration value
+            // of 2 plus 11, relative rendering intent.
+            (0, 1),
+            (0, 1),
+            (1, 2),
+            (1, 2),
+            (0, 1),
+            (2, 2),
+            (11, 4),
+            (1, 2),
+            // No extensions, then default transform data.
+            (0, 2),
+            (1, 1),
+        ];
+        let mut bytes = Vec::new();
+        let mut written = 0;
+        for (value, count) in fields {
+            for bit in 0..count {
+                if written % 8 == 0 {
+                    bytes.push(0);
+                }
+                *bytes.last_mut().unwrap() |= (((value >> bit) & 1) as u8) << (written % 8);
+                written += 1;
+            }
+        }
+        bytes
+    }
+
+    /// JPEG XL frames decode, with dicom-rs's own decoder, to the samples they
+    /// store, under every JPEG XL transfer syntax: 8-bit grayscale, 12-bit
+    /// grayscale whose codestream declares 12 bits per sample (the decoder
+    /// writes them scaled to 16 bits), 16-bit grayscale in a container, and
+    /// 8-bit RGB.
     #[test]
-    fn jpeg_xl_has_no_pixel_decoder() {
-        for uid in [
+    fn jpeg_xl_frames_decode_to_their_stored_samples() {
+        let grey_8: Vec<u16> = (0..15).map(|index| index * 17).collect();
+        for transfer_syntax in [
             uids::JPEGXL_LOSSLESS,
             uids::JPEGXLJPEG_RECOMPRESSION,
             uids::JPEGXL,
         ] {
-            let transfer_syntax = TransferSyntaxRegistry.get(uid).unwrap();
-            assert!(transfer_syntax.pixel_data_reader().is_none(), "{uid}");
+            for (layout, bits, codestream, samples) in [
+                ((3, 5, 1), (8, 8), &JPEG_XL_GREY_8[..], &grey_8[..]),
+                (
+                    (4, 4, 1),
+                    (16, 12),
+                    &JPEG_XL_GREY_12[..],
+                    &JPEG_XL_GREY_12_SAMPLES[..],
+                ),
+                (
+                    (2, 4, 1),
+                    (16, 16),
+                    &JPEG_XL_GREY_16[..],
+                    &JPEG_XL_GREY_16_SAMPLES[..],
+                ),
+                (
+                    (2, 3, 3),
+                    (8, 8),
+                    &JPEG_XL_RGB[..],
+                    &JPEG_XL_RGB_SAMPLES[..],
+                ),
+            ] {
+                let object = jpeg_xl_object(transfer_syntax, layout, bits, &[codestream]);
+                assert_eq!(
+                    decoded_bytes(&object, 0),
+                    Ok(native_bytes(samples, bits.0)),
+                    "{transfer_syntax} {layout:?}"
+                );
+            }
+        }
+    }
+
+    /// A multi-frame JPEG XL file, one fragment a frame, decodes the frame it
+    /// is asked for, with a window over its own values, and has a thumbnail.
+    #[test]
+    fn multi_frame_jpeg_xl_decodes_each_frame_with_its_window_and_thumbnail() {
+        let object = jpeg_xl_object(
+            uids::JPEGXL_LOSSLESS,
+            (3, 5, 1),
+            (8, 8),
+            &[&JPEG_XL_GREY_8, &JPEG_XL_GREY_8_INVERTED],
+        );
+        let file = read_back("jpeg-xl", object.clone(), "Jpeg^Xl");
+
+        assert_eq!(patient_name(&file), Some("Jpeg^Xl"));
+        for (frame_index, first, last) in [(0, 0.0, 238.0), (1, 255.0, 17.0)] {
+            let frame = file.decode_frame(frame_index).unwrap();
+            assert_eq!(frame.frame_count, 2);
+            assert_eq!(
+                [(0, 0), (4, 2)].map(|(x, y)| frame.pixel_probe(x, y)),
+                [first, last].map(|value| Some(PixelProbeValue::Monochrome(value)))
+            );
+            assert!(frame.window_level_available());
+            let window = frame.full_dynamic_window().unwrap();
+            assert_eq!(
+                (window.center, window.width),
+                ((first + last) / 2.0, (first - last).abs())
+            );
+        }
+        let thumbnail = thumbnail_greys(&object, "jpeg-xl-thumbnail");
+        assert!(
+            thumbnail.len() == 2 && thumbnail[0] < thumbnail[1],
+            "{thumbnail:?}"
+        );
+    }
+
+    /// A JPEG recompressed as JPEG XL, stored YBR_FULL_422 as JPEG Baseline
+    /// is, decodes to its colours as RGB, from a container whose header is
+    /// split across partial codestream boxes: each block's centre is within
+    /// one level of libjpeg's decoding of the original JPEG.
+    #[test]
+    fn recompressed_jpeg_decodes_to_its_colours() {
+        let mut object = jpeg_xl_object(
+            uids::JPEGXLJPEG_RECOMPRESSION,
+            (16, 32, 3),
+            (8, 8),
+            &[&jpeg_xl_container(&JPEG_XL_RECOMPRESSED_BLOCKS, 5)],
+        );
+        object.put_element(DataElement::new(
+            tags::PHOTOMETRIC_INTERPRETATION,
+            VR::CS,
+            PrimitiveValue::from("YBR_FULL_422"),
+        ));
+
+        let rgb = decoded_bytes(&object, 0).unwrap();
+
+        assert_eq!(rgb.len(), 32 * 16 * 3);
+        for ((x, y), libjpeg) in [
+            ((8, 4), [254, 0, 0]),
+            ((24, 4), [0, 255, 1]),
+            ((8, 12), [0, 0, 254]),
+            ((24, 12), [255, 255, 255]),
+        ] {
+            let offset = (y * 32 + x) * 3;
+            let pixel = &rgb[offset..offset + 3];
+            assert!(
+                pixel
+                    .iter()
+                    .zip(libjpeg)
+                    .all(|(&value, expected)| value.abs_diff(expected) <= 1),
+                "({x}, {y}): {pixel:?}"
+            );
+        }
+    }
+
+    /// The frame header is read from a bare codestream, from a container's
+    /// codestream box after a level box, and from partial codestream boxes
+    /// split at any byte with a padding byte after them, and gives the frame
+    /// as the decoder writes it: an alpha channel is a sample of its own.
+    #[test]
+    fn jpeg_xl_frame_header_is_read_from_every_form_of_stream() {
+        let header = |stream: &[u8]| {
+            super::jpeg_xl_header(stream).map(|header| {
+                let size = header.size;
+                (
+                    size.columns,
+                    size.rows,
+                    size.components,
+                    header.bits_per_sample,
+                )
+            })
+        };
+        assert_eq!(header(&JPEG_XL_GREY_8), Some((5, 3, 1, 8)));
+        assert_eq!(header(&JPEG_XL_GREY_12), Some((4, 4, 1, 12)));
+        assert_eq!(header(&JPEG_XL_GREY_16), Some((4, 2, 1, 16)));
+        assert_eq!(header(&JPEG_XL_RGB), Some((3, 2, 3, 8)));
+        assert_eq!(header(&JPEG_XL_RGBA), Some((3, 2, 4, 8)));
+        for split in 0..=JPEG_XL_RECOMPRESSED_BLOCKS.len() {
+            let mut container = jpeg_xl_container(&JPEG_XL_RECOMPRESSED_BLOCKS, split);
+            container.push(0);
+            assert_eq!(header(&container), Some((32, 16, 3, 8)), "{split}");
+        }
+        assert_eq!(
+            header(&jpeg_xl_grey_header(40000, 3)),
+            Some((3, 40000, 1, 8))
+        );
+        for not_jpeg_xl in [&JPEG_XL_GREY_8[..3], &JPEG2000_5_BY_3[..], &[0xFF, 0xD8]] {
+            assert_eq!(header(not_jpeg_xl), None);
+        }
+    }
+
+    /// A JPEG XL frame that cannot be shown says why in plain words, with the
+    /// error behind it. A header that disagrees with the attributes is refused
+    /// as damaged before the decoder runs: an alpha channel the attributes
+    /// leave out, or samples of more bits than they allocate. A codestream cut
+    /// short after its header is damaged too, as the decoder finds. 32 bits
+    /// allocated is a kind of image Dicron cannot display.
+    #[test]
+    fn jpeg_xl_frames_that_cannot_be_shown_say_why() {
+        let damaged = "This image seems to be damaged, so it can't be displayed.";
+        for (object, message, detail) in [
+            (
+                jpeg_xl_object(uids::JPEGXL_LOSSLESS, (2, 3, 3), (8, 8), &[&JPEG_XL_RGBA]),
+                damaged,
+                "damaged: its frame header describes 3 x 2 pixels of 4 samples, \
+                 where the attributes describe 3 x 2 pixels of 3",
+            ),
+            (
+                jpeg_xl_object(uids::JPEGXL, (2, 4, 1), (8, 8), &[&JPEG_XL_GREY_16]),
+                damaged,
+                "damaged: its frame header describes 16-bit integer samples, \
+                 where the attributes allocate 8 bits",
+            ),
+            (
+                jpeg_xl_object(
+                    uids::JPEGXL_LOSSLESS,
+                    (3, 5, 1),
+                    (8, 8),
+                    &[&JPEG_XL_GREY_8[..12]],
+                ),
+                damaged,
+                "could not decode DICOM pixel data frame 1",
+            ),
+            (
+                jpeg_xl_object(
+                    uids::JPEGXL_LOSSLESS,
+                    (3, 5, 1),
+                    (32, 8),
+                    &[&JPEG_XL_GREY_8],
+                ),
+                "Dicron can't display this kind of image (JPEG XL, 32 bits allocated).",
+                "JPEG XL images with 32 bits allocated are not supported",
+            ),
+        ] {
+            let reason = reason_shown(&object);
+            assert_eq!(reason.to_string(), message, "{reason:?}");
+            assert!(reason.detail().unwrap().contains(detail), "{reason:?}");
         }
     }
 
@@ -4988,49 +5532,64 @@ mod tests {
         }
     }
 
-    /// Every transfer syntax whose library decoder sizes its output from the
+    /// Every transfer syntax whose decoder sizes its output from the
     /// codestream has that size checked against Rows, Columns and
     /// SamplesPerPixel before its decoder runs. Behind 3 x 5 attributes, a
     /// codestream that claims 65535 x 65535 (JPEG, JPEG-LS) or 40000 x 40000
-    /// (JPEG 2000, HTJ2K), or the transposed 3 x 5, is refused as damaged;
-    /// one that agrees passes the check.
+    /// (JPEG 2000, HTJ2K, JPEG XL), or the transposed 3 x 5, is refused as
+    /// damaged; one that agrees passes the check.
     #[test]
     fn every_codestream_transfer_syntax_checks_the_frame_size() {
-        // A JPEG or JPEG-LS stream with this frame marker, or a JPEG 2000
-        // codestream for none, of `rows` x `columns` one-sample pixels.
-        let stream = |marker: Option<u8>, rows: u16, columns: u16| match marker {
-            Some(marker) => [
+        enum Codestream {
+            /// A JPEG or JPEG-LS stream with this frame marker.
+            Jpeg(u8),
+            Jpeg2000,
+            JpegXl,
+        }
+        // A codestream of `rows` x `columns` one-sample pixels.
+        let stream = |codestream: &Codestream, rows: u16, columns: u16| match *codestream {
+            Codestream::Jpeg(marker) => [
                 &[0xFF, 0xD8, 0xFF, marker, 0x00, 0x0B, 0x08][..],
                 &rows.to_be_bytes(),
                 &columns.to_be_bytes(),
                 &[0x01, 0x01, 0x11, 0x00, 0xFF, 0xD9],
             ]
             .concat(),
-            None => {
+            Codestream::Jpeg2000 => {
                 let mut stream = JPEG2000_5_BY_3;
                 for (offset, value) in [(8, columns), (12, rows), (24, columns), (28, rows)] {
                     stream[offset..offset + 4].copy_from_slice(&u32::from(value).to_be_bytes());
                 }
                 stream.to_vec()
             }
+            Codestream::JpegXl => jpeg_xl_grey_header(rows, columns),
         };
-        for (uid, marker, huge) in [
-            (uids::JPEG_BASELINE8_BIT, Some(0xC0), 65535),
-            (uids::JPEG_LOSSLESS, Some(0xC3), 65535),
-            (uids::JPEG_LOSSLESS_SV1, Some(0xC3), 65535),
-            (uids::JPEGLS_LOSSLESS, Some(0xF7), 65535),
-            (uids::JPEGLS_NEAR_LOSSLESS, Some(0xF7), 65535),
-            (uids::JPEG2000_LOSSLESS, None, 40000),
-            (uids::JPEG2000, None, 40000),
-            (uids::JPEG2000MC_LOSSLESS, None, 40000),
-            (uids::JPEG2000MC, None, 40000),
-            (uids::HTJ2K_LOSSLESS, None, 40000),
-            (uids::HTJ2K_LOSSLESS_RPCL, None, 40000),
-            (uids::HTJ2K, None, 40000),
+        for (uid, codestream, huge) in [
+            (uids::JPEG_BASELINE8_BIT, Codestream::Jpeg(0xC0), 65535),
+            (uids::JPEG_LOSSLESS, Codestream::Jpeg(0xC3), 65535),
+            (uids::JPEG_LOSSLESS_SV1, Codestream::Jpeg(0xC3), 65535),
+            (uids::JPEGLS_LOSSLESS, Codestream::Jpeg(0xF7), 65535),
+            (uids::JPEGLS_NEAR_LOSSLESS, Codestream::Jpeg(0xF7), 65535),
+            (uids::JPEG2000_LOSSLESS, Codestream::Jpeg2000, 40000),
+            (uids::JPEG2000, Codestream::Jpeg2000, 40000),
+            (uids::JPEG2000MC_LOSSLESS, Codestream::Jpeg2000, 40000),
+            (uids::JPEG2000MC, Codestream::Jpeg2000, 40000),
+            (uids::HTJ2K_LOSSLESS, Codestream::Jpeg2000, 40000),
+            (uids::HTJ2K_LOSSLESS_RPCL, Codestream::Jpeg2000, 40000),
+            (uids::HTJ2K, Codestream::Jpeg2000, 40000),
+            (uids::JPEGXL_LOSSLESS, Codestream::JpegXl, 40000),
+            (uids::JPEGXLJPEG_RECOMPRESSION, Codestream::JpegXl, 40000),
+            (uids::JPEGXL, Codestream::JpegXl, 40000),
         ] {
             for (rows, columns) in [(huge, huge), (5, 3)] {
-                let object =
-                    compressed_test_object(uid, VR::US, 3, 5, 8, stream(marker, rows, columns));
+                let object = compressed_test_object(
+                    uid,
+                    VR::US,
+                    3,
+                    5,
+                    8,
+                    stream(&codestream, rows, columns),
+                );
                 let error = decoded_bytes(&object, 0).unwrap_err();
                 assert!(
                     error.contains(&format!(
@@ -5041,7 +5600,7 @@ mod tests {
                 );
             }
 
-            let object = compressed_test_object(uid, VR::US, 3, 5, 8, stream(marker, 3, 5));
+            let object = compressed_test_object(uid, VR::US, 3, 5, 8, stream(&codestream, 3, 5));
             if let Err(error) = decoded_bytes(&object, 0) {
                 assert!(!error.contains("frame header"), "{uid}: {error}");
             }
@@ -5172,40 +5731,30 @@ mod tests {
             .map(|item| item.value.as_str())
     }
 
-    /// A video or JPEG XL file still has its tags read, and says in plain
-    /// words why it has no image, naming its kind of pixel data. The video
-    /// declares 90 frames in one fragment, as a recorded stream does.
+    /// A video file still has its tags read, and says in plain words why it
+    /// has no image, naming its codec. It declares 90 frames in one fragment,
+    /// as a recorded stream does.
     #[test]
-    fn video_and_jpeg_xl_files_read_their_tags_and_say_why_they_show_no_image() {
-        for (transfer_syntax, number_of_frames, reason, message) in [
-            (
-                "1.2.840.10008.1.2.4.102",
-                "90",
-                UndisplayableFrame::Video("H.264"),
-                "H.264 video can't be displayed. Dicron shows its tags only.",
-            ),
-            (
-                "1.2.840.10008.1.2.4.110",
-                "1",
-                UndisplayableFrame::JpegXl,
-                "JPEG XL images can't be displayed yet.",
-            ),
-        ] {
-            let mut object =
-                compressed_test_object(transfer_syntax, VR::US, 16, 16, 8, vec![0x5A; 64]);
-            object.put_element(DataElement::new(
-                tags::NUMBER_OF_FRAMES,
-                VR::IS,
-                PrimitiveValue::from(number_of_frames),
-            ));
+    fn video_files_read_their_tags_and_say_why_they_show_no_image() {
+        let mut object = compressed_test_object(uids::MPEG4HP41, VR::US, 16, 16, 8, vec![0x5A; 64]);
+        object.put_element(DataElement::new(
+            tags::NUMBER_OF_FRAMES,
+            VR::IS,
+            PrimitiveValue::from("90"),
+        ));
 
-            let file = read_back("undecodable", object, "Sample^Undecodable");
+        let file = read_back("undecodable", object, "Sample^Undecodable");
 
-            assert_eq!(patient_name(&file), Some("Sample^Undecodable"));
-            let decoded = file.decode_frame(0);
-            assert_eq!(decoded.as_ref().err(), Some(&reason), "{transfer_syntax}");
-            assert_eq!(decoded.err().unwrap().to_string(), message);
-        }
+        assert_eq!(patient_name(&file), Some("Sample^Undecodable"));
+        let decoded = file.decode_frame(0);
+        assert_eq!(
+            decoded.as_ref().err(),
+            Some(&UndisplayableFrame::Video("H.264"))
+        );
+        assert_eq!(
+            decoded.err().unwrap().to_string(),
+            "H.264 video can't be displayed. Dicron shows its tags only."
+        );
     }
 
     /// Every video transfer syntax names its codec, and no other does.

@@ -345,8 +345,8 @@ mod tests {
     /// tags, and the viewer says why it shows no image instead of an error.
     #[test]
     fn an_opened_file_that_cannot_be_decoded_shows_its_tags_and_why() {
-        let path = temporary_file("opened-jpeg-xl");
-        write_undecodable_dicom(&path, uids::JPEGXL_LOSSLESS, "Jpeg^Xl");
+        let path = temporary_file("opened-hevc");
+        write_undecodable_dicom(&path, uids::HEVCMP51, "Hevc^Video");
         let context = egui::Context::default();
         let mut app = DicronApp {
             dicom_index: Some(build_for_file(&path).unwrap()),
@@ -364,10 +364,10 @@ mod tests {
         assert_eq!(app.error_message, None);
         assert_eq!(app.selected_slice, Some(SliceSelection::new(0, 0, 0, 0)));
         assert_eq!(app.selected_dicom_path.as_deref(), Some(path.as_path()));
-        assert_eq!(shown_patient_name(&app), Some("Jpeg^Xl"));
+        assert_eq!(shown_patient_name(&app), Some("Hevc^Video"));
         assert_eq!(
             shown_reason(&app).as_deref(),
-            Some("JPEG XL images can't be displayed yet.")
+            Some("HEVC video can't be displayed. Dicron shows its tags only.")
         );
         assert!(app.loaded_image.is_none());
     }

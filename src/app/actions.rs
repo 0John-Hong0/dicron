@@ -3097,8 +3097,8 @@ pub(in crate::app) mod loading_tests {
     /// error, and each frame's file is read once.
     #[test]
     fn autoplay_steps_through_a_file_whose_frames_cannot_be_decoded() {
-        let path = temporary_file("autoplay-jpeg-xl");
-        write_undecodable_dicom(&path, uids::JPEGXL_LOSSLESS, "Jpeg^Xl");
+        let path = temporary_file("autoplay-damaged-jpeg");
+        write_undecodable_dicom(&path, uids::JPEG_BASELINE8_BIT, "Damaged^Jpeg");
         let mut object = dicom_object::open_file(&*path).unwrap();
         object.put_element(DataElement::new(
             tags::NUMBER_OF_FRAMES,
@@ -3136,10 +3136,7 @@ pub(in crate::app) mod loading_tests {
             app.playback.last_tick = Some(Instant::now() - Duration::from_secs(1));
             app.handle_autoplay(&context);
             shown.push(app.current_slice_index());
-            assert_eq!(
-                shown_reason(&app).as_deref(),
-                Some("JPEG XL images can't be displayed yet.")
-            );
+            assert_eq!(shown_reason(&app).as_deref(), Some(DAMAGED_MESSAGE));
             assert_eq!(app.error_message, None);
             assert!(app.playback.enabled);
         }
