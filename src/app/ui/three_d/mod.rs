@@ -275,6 +275,9 @@ fn show_transfer_preset_menu(ui: &mut egui::Ui, render: &mut VolumeRenderState) 
 }
 
 pub(super) fn show_body(app: &mut DicronApp, ui: &mut egui::Ui) {
+    // Every mode fills the panel, so an export captures all of it.
+    app.export.view_rect = ui.available_rect_before_wrap();
+
     match app.three_d.view_mode {
         ViewMode::ThreeD(mode) => match mode.mpr_mode() {
             Some(mpr_mode) => mpr::show(app, ui, mpr_mode),
@@ -447,6 +450,39 @@ mod tests {
 
         assert!(!texts.iter().any(|text| text == "WL"), "{texts:?}");
         assert!(texts.iter().any(|text| text == "2D"));
+    }
+
+    /// Every 3D mode exports the whole body it fills, all three MPR views
+    /// included.
+    #[test]
+    fn the_exported_area_is_the_whole_3d_body() {
+        for mode in ThreeDMode::ALL {
+            let mut app = app_in_mode(mode, TransferPreset::Grayscale);
+            let context = egui::Context::default();
+            let mut body_rect = egui::Rect::NOTHING;
+            let _ = context.run_ui(egui::RawInput::default(), |ui| {
+                egui::CentralPanel::default().show_inside(ui, |ui| {
+                    body_rect = ui.max_rect();
+                    show_body(&mut app, ui);
+                });
+            });
+
+            assert_eq!(app.export.view_rect, body_rect, "{mode:?}");
+        }
+    }
+
+    /// The 3D workspace can be exported once it shows the selected series.
+    #[test]
+    fn the_3d_view_can_be_exported_while_it_shows_the_selected_series() {
+        let mut app = app_in_mode(ThreeDMode::Mpr, TransferPreset::Grayscale);
+        assert!(app.can_export_view());
+
+        app.select_in_memory_series(1);
+        assert!(!app.can_export_view(), "the workspace is being replaced");
+
+        app.select_in_memory_series(0);
+        app.three_d.active = None;
+        assert!(!app.can_export_view(), "the volume is being prepared");
     }
 
     fn geometry(slice_thickness_mm: Option<f64>) -> VolumeGeometry {

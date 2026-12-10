@@ -33,6 +33,7 @@ impl DicomTreeViewMode {
 pub(crate) struct AppSettings {
     pub(crate) open_dicom_directory: Option<PathBuf>,
     pub(crate) open_folder_directory: Option<PathBuf>,
+    pub(crate) save_image_directory: Option<PathBuf>,
     /// Whether newly loaded Patient/Study/Series nodes start expanded.
     pub(crate) expand_tree_by_default: bool,
     /// Which DICOM tree presentation is shown.
@@ -52,6 +53,7 @@ impl Default for AppSettings {
         Self {
             open_dicom_directory: None,
             open_folder_directory: None,
+            save_image_directory: None,
             expand_tree_by_default: true,
             dicom_tree_view_mode: DicomTreeViewMode::SeriesPreviews,
             check_for_updates_on_startup: true,
@@ -120,6 +122,12 @@ impl AppSettings {
                         settings.open_folder_directory = Some(directory);
                     }
                 }
+                "save_image_directory" => {
+                    let directory = PathBuf::from(value);
+                    if directory.is_dir() {
+                        settings.save_image_directory = Some(directory);
+                    }
+                }
                 "expand_tree_by_default" => {
                     settings.expand_tree_by_default = value.trim() != "false";
                 }
@@ -185,6 +193,13 @@ impl AppSettings {
         }
     }
 
+    pub(crate) fn remember_save_image_path(&mut self, saved_image_path: &Path) {
+        if let Some(directory) = saved_image_path.parent().filter(|path| path.is_dir()) {
+            self.save_image_directory = Some(directory.to_path_buf());
+            self.save();
+        }
+    }
+
     fn save(&self) {
         let Some(settings_path) = &self.file_path else {
             return;
@@ -213,6 +228,11 @@ impl AppSettings {
             &mut settings_text,
             "open_folder_directory",
             self.open_folder_directory.as_deref(),
+        );
+        push_setting_line(
+            &mut settings_text,
+            "save_image_directory",
+            self.save_image_directory.as_deref(),
         );
 
         settings_text.push_str("expand_tree_by_default=");
@@ -431,6 +451,28 @@ mod tests {
         let missing_setting = AppSettings::from_text("theme_preference=dark\n");
 
         assert!(missing_setting.show_viewer_tools);
+    }
+
+    #[test]
+    fn the_save_image_directory_round_trips_through_settings_text() {
+        let directory = temporary_directory("save-image");
+        std::fs::create_dir_all(&directory).unwrap();
+        let settings = AppSettings {
+            save_image_directory: Some(directory.clone()),
+            ..Default::default()
+        };
+
+        let loaded_settings = AppSettings::from_text(&settings.to_text());
+        assert_eq!(
+            loaded_settings.save_image_directory,
+            Some(directory.clone())
+        );
+        assert_eq!(loaded_settings.open_dicom_directory, None);
+        assert_eq!(loaded_settings.open_folder_directory, None);
+
+        std::fs::remove_dir_all(&directory).unwrap();
+        let missing_directory_settings = AppSettings::from_text(&settings.to_text());
+        assert_eq!(missing_directory_settings.save_image_directory, None);
     }
 
     #[test]

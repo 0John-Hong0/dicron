@@ -20,6 +20,8 @@ This project uses semantic versioning while it remains practical for a small des
 - Make window/level dragging more responsive on large grayscale images and scale the drag
   sensitivity with the measured value range on high-bit-depth images.
 - Show the image dimensions in the 2D viewer's lower-left overlay.
+- Copy or save the displayed 2D or 3D view from the Export menu, or export the 2D image at its
+  own scale with the current window/level and orientation. Files can be saved as PNG or JPEG.
 
 ## [0.7.0] - 2026-11-11
 

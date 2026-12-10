@@ -6,8 +6,8 @@ use super::three_d::ThreeDControlAction;
 use super::toolbar::ToolbarAction;
 use super::{metadata_panel, status_bar as status, three_d, toolbar, viewer};
 use crate::app::DicronApp;
-use crate::app::state::ResizeSide;
-use crate::app::state::ViewerTool;
+use crate::app::export::ExportContent;
+use crate::app::state::{ResizeSide, ViewerTool};
 use crate::settings::DicomTreeViewMode;
 use crate::theme;
 
@@ -20,6 +20,7 @@ pub(super) fn show(app: &mut DicronApp, ui: &mut egui::Ui, frame: &mut eframe::F
     app.receive_scan_messages(ui.ctx());
     app.receive_volume_job_messages(ui.ctx());
     app.receive_frame_load(ui.ctx());
+    app.advance_export(ui.ctx());
     app.handle_dropped_paths(ui.ctx());
     app.handle_keyboard_shortcuts(ui.ctx());
     app.handle_autoplay(ui.ctx());
@@ -34,6 +35,8 @@ pub(super) fn show(app: &mut DicronApp, ui: &mut egui::Ui, frame: &mut eframe::F
                 ui,
                 app.settings.theme_preference,
                 app.open_source.is_some() && !app.scan.is_active() && !app.frame_load.is_active(),
+                app.can_export_view(),
+                app.can_export_image(),
                 app.text_encoding,
             ) {
                 app.handle_toolbar_action(ui.ctx(), action);
@@ -70,6 +73,10 @@ pub(super) fn show(app: &mut DicronApp, ui: &mut egui::Ui, frame: &mut eframe::F
             // In 3D, 2D and Escape already leave a preparation behind.
             if status::show_volume_build_status(ui, app.three_d.job.progress(), !in_three_d) {
                 app.cancel_volume_build();
+            }
+
+            if status::show_notice_status(ui, app.export.notice()) {
+                app.export.dismiss_notice();
             }
 
             if status::show_error_status(ui, app.error_message.as_deref()) {
@@ -156,6 +163,7 @@ pub(super) fn show(app: &mut DicronApp, ui: &mut egui::Ui, frame: &mut eframe::F
     }
 
     if app.panel_layout.viewer_collapsed() {
+        app.export.view_rect = egui::Rect::NOTHING;
         // The side panels share the whole width; keep later IDs as the viewer leaves them.
         ui.skip_ahead_auto_ids(1);
     } else {
@@ -253,7 +261,11 @@ mod toolbar_tests {
 
     use super::*;
     use crate::app::background_tasks::ScanProgress;
+    use crate::app::export::ExportTarget;
+    use crate::app::export::tests::{colours, load_test_image};
     use crate::app::frame_loading::FrameLoadPhase;
+    use crate::app::state::ViewportTransform;
+    use crate::dicom::render_frame;
 
     #[test]
     fn loading_status_stays_visible_and_in_place_through_scan_to_image_handoff() {
@@ -328,6 +340,371 @@ mod toolbar_tests {
             [false, true]
         );
         assert_eq!(output.platform_output.num_completed_passes, 2);
+    }
+
+    /// Every text a frame painted, with where it was painted.
+    fn painted_texts(output: &egui::FullOutput) -> Vec<(String, egui::Rect)> {
+        fn collect(shape: &egui::Shape, texts: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(text) => texts.push((
+                    text.galley.text().to_owned(),
+                    egui::Rect::from_min_size(text.pos, text.galley.size()),
+                )),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, texts)),
+                _ => {}
+            }
+        }
+
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            collect(&clipped.shape, &mut texts);
+        }
+        texts
+    }
+
+    fn painted_text_center(output: &egui::FullOutput, wanted: &str) -> Option<egui::Pos2> {
+        painted_texts(output)
+            .into_iter()
+            .find(|(text, _)| text == wanted)
+            .map(|(_, rect)| rect.center())
+    }
+
+    fn screenshot_requests(output: &egui::FullOutput) -> Vec<egui::UserData> {
+        output.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .iter()
+            .filter_map(|command| match command {
+                egui::ViewportCommand::Screenshot(user_data) => Some(user_data.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The events of a primary click at `point`, for two frames.
+    fn press_and_release(point: egui::Pos2) -> [Vec<egui::Event>; 2] {
+        let button = |pressed| egui::Event::PointerButton {
+            pos: point,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        [
+            vec![egui::Event::PointerMoved(point), button(true)],
+            vec![button(false)],
+        ]
+    }
+
+    /// Choosing Copy view captures a later frame than the one that painted
+    /// the open menu, and copies the viewer's part of that capture.
+    #[test]
+    fn copying_the_view_captures_a_frame_without_the_menu() {
+        const PIXELS_PER_POINT: f32 = 1.5;
+        let screen_size = egui::vec2(1_200.0, 700.0);
+        let context = egui::Context::default();
+        context.set_pixels_per_point(PIXELS_PER_POINT);
+        let mut app = DicronApp::default();
+        // No release check goes to the network from a test.
+        app.about_dialog.startup_check_pending = false;
+        app.loaded_image = Some(crate::app::ui::ViewerImage::upload(
+            &context,
+            "export-flow",
+            crate::dicom::DisplayPixels {
+                width: 2,
+                height: 2,
+                rgba: vec![255; 16],
+            },
+        ));
+        let mut frame = |events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, screen_size)),
+                events,
+                ..Default::default()
+            };
+            let output = context.run_ui(input, |ui| {
+                show(&mut app, ui, &mut eframe::Frame::_new_kittest());
+            });
+            (
+                output,
+                app.export.view_rect,
+                app.export.notice().map(str::to_owned),
+            )
+        };
+        let (output, ..) = frame(Vec::new());
+        let open_folder = painted_text_center(&output, "Open Folder").unwrap();
+        let export = painted_text_center(&output, "Export").unwrap();
+        assert!(open_folder.x < export.x && open_folder.y == export.y);
+
+        let [press, release] = press_and_release(export);
+        let _ = frame(press);
+        let _ = frame(release);
+        let (output, ..) = frame(Vec::new());
+        let copy_view = painted_text_center(&output, "Copy view").expect("the menu opened");
+
+        let [press, release] = press_and_release(copy_view);
+        let _ = frame(press);
+        let (click_frame, ..) = frame(release);
+        assert!(
+            screenshot_requests(&click_frame).is_empty(),
+            "the frame that chose Copy view painted the menu"
+        );
+
+        let (request_frame, ..) = frame(Vec::new());
+        let requests = screenshot_requests(&request_frame);
+        assert_eq!(requests.len(), 1);
+        assert_eq!(painted_text_center(&request_frame, "Copy view"), None);
+
+        // eframe captures the frame after the one that asked.
+        let (captured_frame, view_rect, _) = frame(Vec::new());
+        assert_eq!(painted_text_center(&captured_frame, "Copy view"), None);
+        assert!(screenshot_requests(&captured_frame).is_empty());
+
+        // A screenshot whose pixels name their own column and row.
+        let screenshot_size = [
+            (screen_size.x * PIXELS_PER_POINT) as usize,
+            (screen_size.y * PIXELS_PER_POINT) as usize,
+        ];
+        let pixels = (0..screenshot_size[1])
+            .flat_map(|row| (0..screenshot_size[0]).map(move |column| (column, row)))
+            .map(|(column, row)| {
+                egui::Color32::from_rgb((column % 256) as u8, (row % 256) as u8, 255)
+            })
+            .collect();
+        let screenshot = std::sync::Arc::new(egui::ColorImage::new(screenshot_size, pixels));
+        let (answered_frame, _, notice) = frame(vec![egui::Event::Screenshot {
+            viewport_id: egui::ViewportId::ROOT,
+            user_data: requests[0].clone(),
+            image: screenshot,
+        }]);
+
+        let copied = copied_images(&answered_frame);
+        let pixel_min = (view_rect.min.to_vec2() * PIXELS_PER_POINT).round();
+        let pixel_size = (view_rect.max.to_vec2() * PIXELS_PER_POINT).round() - pixel_min;
+        assert_eq!(copied.len(), 1);
+        assert_eq!(
+            copied[0].size,
+            [pixel_size.x as usize, pixel_size.y as usize]
+        );
+        assert_eq!(
+            (copied[0].pixels[0].r(), copied[0].pixels[0].g()),
+            (
+                (pixel_min.x as usize % 256) as u8,
+                (pixel_min.y as usize % 256) as u8
+            )
+        );
+        let expected_notice = format!(
+            "Copied the view to the clipboard ({} × {} px).",
+            pixel_size.x, pixel_size.y
+        );
+        assert_eq!(notice.as_deref(), Some(expected_notice.as_str()));
+        assert!(painted_text_center(&answered_frame, &expected_notice).is_some());
+    }
+
+    fn copied_images(output: &egui::FullOutput) -> Vec<egui::ColorImage> {
+        output
+            .platform_output
+            .commands
+            .iter()
+            .filter_map(|command| match command {
+                egui::OutputCommand::CopyImage(image) => Some(image.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// One frame of the whole window at `time`, in seconds.
+    fn window_frame(
+        context: &egui::Context,
+        app: &mut DicronApp,
+        events: Vec<egui::Event>,
+        time: f64,
+    ) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1_200.0, 700.0),
+            )),
+            events,
+            time: Some(time),
+            ..Default::default()
+        };
+        context.run_ui(input, |ui| {
+            show(app, ui, &mut eframe::Frame::_new_kittest());
+        })
+    }
+
+    /// An app showing the export test image, which it returns decoded on its
+    /// own.
+    fn app_showing_the_test_image(
+        context: &egui::Context,
+        pixel_spacing: Option<&str>,
+    ) -> (DicronApp, crate::dicom::DecodedFrame) {
+        let mut app = DicronApp::default();
+        // No release check goes to the network from a test.
+        app.about_dialog.startup_check_pending = false;
+        let frame = load_test_image(context, &mut app, pixel_spacing);
+        (app, frame)
+    }
+
+    /// Open Export and click `label`, starting at `time` and spending half a
+    /// second; returns the frame of the click.
+    fn choose_export_item(
+        context: &egui::Context,
+        app: &mut DicronApp,
+        label: &str,
+        time: f64,
+    ) -> egui::FullOutput {
+        let output = window_frame(context, app, Vec::new(), time);
+        let export = painted_text_center(&output, "Export").unwrap();
+        let [press, release] = press_and_release(export);
+        let _ = window_frame(context, app, press, time + 0.1);
+        let _ = window_frame(context, app, release, time + 0.2);
+        let output = window_frame(context, app, Vec::new(), time + 0.3);
+        let item = painted_text_center(&output, label).expect("the menu opened");
+        let [press, release] = press_and_release(item);
+        let _ = window_frame(context, app, press, time + 0.4);
+        window_frame(context, app, release, time + 0.5)
+    }
+
+    fn painted_text_rect(output: &egui::FullOutput, wanted: &str) -> Option<egui::Rect> {
+        painted_texts(output)
+            .into_iter()
+            .find(|(text, _)| text == wanted)
+            .map(|(_, rect)| rect)
+    }
+
+    /// Copy image renders the frame on the frame that chose it, with no
+    /// screenshot. Its confirmation names its size and stays four seconds,
+    /// unless dismissed sooner.
+    #[test]
+    fn copying_the_image_confirms_its_size_until_dismissed_or_expired() {
+        let context = egui::Context::default();
+        let (mut app, frame) = app_showing_the_test_image(&context, None);
+        app.viewport_transform.zoom = 2.0;
+        let notice = "Copied the image to the clipboard (3 × 2 px).";
+
+        // Chosen at 1.5 s.
+        let chosen = choose_export_item(&context, &mut app, "Copy image", 1.0);
+
+        assert!(screenshot_requests(&chosen).is_empty());
+        let copied = copied_images(&chosen);
+        assert_eq!(copied.len(), 1);
+        assert_eq!(copied[0].size, [3, 2]);
+        assert_eq!(
+            copied[0].pixels,
+            colours(&render_frame(&frame, None).unwrap())
+        );
+        assert!(painted_text_rect(&chosen, notice).is_some());
+        let before_expiry = window_frame(&context, &mut app, Vec::new(), 5.4);
+        assert!(painted_text_rect(&before_expiry, notice).is_some());
+        let expired = window_frame(&context, &mut app, Vec::new(), 5.5);
+        assert_eq!(painted_text_rect(&expired, notice), None);
+
+        // Chosen at 10.5 s, dismissed at once with the button left of it.
+        let chosen = choose_export_item(&context, &mut app, "Copy image", 10.0);
+        let notice_rect = painted_text_rect(&chosen, notice).expect("a new confirmation");
+        let gap = context.global_style().spacing.item_spacing.x;
+        let dismiss = egui::pos2(notice_rect.left() - gap - 3.0, notice_rect.center().y);
+        let [press, release] = press_and_release(dismiss);
+        let _ = window_frame(&context, &mut app, press, 10.6);
+        let _ = window_frame(&context, &mut app, release, 10.7);
+        let dismissed = window_frame(&context, &mut app, Vec::new(), 10.8);
+        assert_eq!(painted_text_rect(&dismissed, notice), None);
+        assert_eq!(app.export.notice(), None);
+    }
+
+    /// The image the viewer paints, as the mesh that maps its texture.
+    fn image_mesh(
+        output: &egui::FullOutput,
+        texture_id: egui::TextureId,
+    ) -> Option<std::sync::Arc<egui::Mesh>> {
+        fn find(
+            shape: &egui::Shape,
+            texture_id: egui::TextureId,
+        ) -> Option<std::sync::Arc<egui::Mesh>> {
+            match shape {
+                egui::Shape::Mesh(mesh) if mesh.texture_id == texture_id => Some(mesh.clone()),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| find(shape, texture_id)),
+                _ => None,
+            }
+        }
+
+        output
+            .shapes
+            .iter()
+            .find_map(|clipped| find(&clipped.shape, texture_id))
+    }
+
+    /// For every flip and quarter turn, each corner of the copied image holds
+    /// the source pixel the viewer paints at that corner of the screen, and
+    /// the copy has the proportions the viewer gives the image, also when
+    /// its pixels are not square.
+    #[test]
+    fn the_copied_image_has_the_corners_and_proportions_the_viewer_paints() {
+        let context = egui::Context::default();
+
+        for pixel_spacing in [None, Some("1\\0.5")] {
+            let (mut app, frame) = app_showing_the_test_image(&context, pixel_spacing);
+            let source = colours(&render_frame(&frame, None).unwrap());
+            let texture_id = app.loaded_image.as_ref().unwrap().texture.id();
+
+            for (flip_horizontal, flip_vertical, rotation_quarters) in [false, true]
+                .into_iter()
+                .flat_map(|horizontal| [false, true].map(|vertical| (horizontal, vertical)))
+                .flat_map(|(horizontal, vertical)| {
+                    (0..4).map(move |quarters| (horizontal, vertical, quarters))
+                })
+            {
+                let transform = ViewportTransform {
+                    zoom: 1.7,
+                    pan: egui::vec2(30.0, -20.0),
+                    flip_horizontal,
+                    flip_vertical,
+                    rotation_quarters,
+                };
+                let case = format!("{pixel_spacing:?}, {transform:?}");
+                app.viewport_transform = transform;
+                let painted = window_frame(&context, &mut app, Vec::new(), 1.0);
+                let mesh = image_mesh(&painted, texture_id).expect("the viewer paints the image");
+                let copied = copied_images(&context.run_ui(egui::RawInput::default(), |ui| {
+                    app.export_image(ui.ctx(), ExportTarget::Clipboard);
+                }))
+                .remove(0);
+
+                let painted_rect = egui::Rect::from_points(
+                    &mesh
+                        .vertices
+                        .iter()
+                        .map(|vertex| vertex.pos)
+                        .collect::<Vec<_>>(),
+                );
+                let [width, height] = copied.size;
+                let copied_aspect = width as f32 / height as f32;
+                assert!(
+                    (copied_aspect / painted_rect.aspect_ratio() - 1.0).abs() < 0.01,
+                    "{case}: {:?} against {painted_rect:?}",
+                    copied.size
+                );
+                for vertex in &mesh.vertices {
+                    let x = if vertex.pos.x > painted_rect.center().x {
+                        width - 1
+                    } else {
+                        0
+                    };
+                    let y = if vertex.pos.y > painted_rect.center().y {
+                        height - 1
+                    } else {
+                        0
+                    };
+                    let column = if vertex.uv.x > 0.5 { 2 } else { 0 };
+                    let row = if vertex.uv.y > 0.5 { 1 } else { 0 };
+                    assert_eq!(
+                        copied.pixels[y * width + x],
+                        source[row * 3 + column],
+                        "{case}: corner ({x}, {y})"
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -1242,6 +1619,12 @@ impl DicronApp {
         match action {
             ToolbarAction::OpenDicom => self.open_dicom_file(context),
             ToolbarAction::OpenFolder => self.open_dicom_folder(context),
+            ToolbarAction::Export(ExportContent::View, target) => {
+                self.choose_view_export(context, target);
+            }
+            ToolbarAction::Export(ExportContent::Image, target) => {
+                self.export_image(context, target);
+            }
             ToolbarAction::SetEncoding(text_encoding) => {
                 self.reopen_with_encoding(context, text_encoding);
             }

@@ -87,6 +87,7 @@ pub(super) fn show(app: &mut DicronApp, ui: &mut egui::Ui) {
 
     let viewer_rect =
         egui::Rect::from_min_size(panel_rect.min, egui::vec2(viewer_width, viewer_height));
+    app.export.view_rect = viewer_rect;
 
     let scrollbar_rect = egui::Rect::from_min_size(
         egui::pos2(viewer_rect.right(), panel_rect.top()),
@@ -1407,6 +1408,30 @@ mod tests {
                     .any(|text| text.galley.text() == detail)
             });
             assert_eq!(shown, error_shown, "pointer at {pointer:?}");
+        }
+    }
+
+    /// An export captures the image viewport with its overlays; the series
+    /// scrollbar beside it is left out.
+    #[test]
+    fn the_exported_area_leaves_out_the_series_scrollbar() {
+        let context = egui::Context::default();
+        let single_image = app_showing_image(&context, "export-area", [4, 4], &[]);
+        let mut series = crate::app::DicronApp::default();
+        series.index_in_memory_series(1);
+
+        for (mut app, scrollbar_width) in [(single_image, 0.0), (series, crate::theme::SPACE_LG)] {
+            let mut panel_rect = egui::Rect::NOTHING;
+            let _ = context.run_ui(viewer_input(Vec::new()), |ui| {
+                egui::CentralPanel::default().show_inside(ui, |ui| {
+                    panel_rect = ui.max_rect();
+                    super::show(&mut app, ui);
+                });
+            });
+
+            let mut expected = panel_rect;
+            expected.max.x -= scrollbar_width;
+            assert_eq!(app.export.view_rect, expected);
         }
     }
 

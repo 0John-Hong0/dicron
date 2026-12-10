@@ -2,6 +2,7 @@
 
 mod actions;
 mod background_tasks;
+mod export;
 mod frame_cache;
 mod frame_loading;
 mod series_thumbnail_cache;

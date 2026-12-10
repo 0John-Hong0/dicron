@@ -12,6 +12,7 @@ use crate::release_check::UpdateCheckOutcome;
 use crate::settings::AppSettings;
 
 use super::background_tasks::{ReleaseCheckJob, ScanController};
+use super::export::ExportState;
 use super::frame_cache::DecodedCache;
 use super::frame_loading::FrameLoadController;
 use super::series_thumbnail_cache::SeriesThumbnailCache;
@@ -661,6 +662,7 @@ pub(crate) struct DicronApp {
     pub(super) playback: PlaybackState,
 
     pub(super) three_d: ThreeDState,
+    pub(super) export: ExportState,
 
     pub(super) panel_layout: PanelLayout,
     // Bumped when the preference changes so CollapsingHeaders get fresh ids.
@@ -711,6 +713,7 @@ impl Default for DicronApp {
             measurements: MeasurementState::default(),
             playback: PlaybackState::default(),
             three_d: ThreeDState::default(),
+            export: ExportState::default(),
             panel_layout: PanelLayout::default(),
             tree_view_generation: 0,
             tree_filter_text: String::new(),
